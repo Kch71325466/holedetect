@@ -1,0 +1,59 @@
+{
+  "output_dir": "captures",
+  "folder_prefix": "pipe",
+  "target_brightness": 82,
+  "stream_align_ms": 1000,
+  "unwrap_size": {
+    "width": 1152,
+    "height": 7500
+  },
+  "camera_serials": {
+    "0": "DB2692092",
+    "90": "DB3570977",
+    "180": "DB3571002",
+    "270": "DB3570994"
+  },
+  "camera_configs": [
+    {
+      "exposure_us": 182.0,
+      "gain_db": 9.0,
+      "line_rate_hz": 4100,
+      "trigger_source": "Line0",
+      "trigger_polarity": "LevelLow",
+      "head_delay_ms": 0,
+      "tail_delay_ms": 430,
+      "no_signal_ms": 80
+    },
+    {
+      "exposure_us": 182.0,
+      "gain_db": 9.0,
+      "line_rate_hz": 4100,
+      "trigger_source": "Line0",
+      "trigger_polarity": "LevelLow",
+      "head_delay_ms": 0,
+      "tail_delay_ms": 430,
+      "no_signal_ms": 80
+    },
+    {
+      "exposure_us": 182.0,
+      "gain_db": 9.0,
+      "line_rate_hz": 4100,
+      "trigger_source": "Line0",
+      "trigger_polarity": "LevelLow",
+      "head_delay_ms": 0,
+      "tail_delay_ms": 430,
+      "no_signal_ms": 80
+    },
+    {
+      "exposure_us": 182.0,
+      "gain_db": 9.0,
+      "line_rate_hz": 4100,
+      "trigger_source": "Line0",
+      "trigger_polarity": "LevelLow",
+      "head_delay_ms": 0,
+      "tail_delay_ms": 430,
+      "no_signal_ms": 80
+    }
+  ],
+  "trigger_camera": "DB3570994"
+}

@@ -1,0 +1,36 @@
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local virtual environments, editors, and OS metadata
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Third-party runtime and installers distributed outside Git
+/runtime/
+/drivers/
+
+# Logs, process state, and regenerable TensorRT caches
+/logs/
+*.log
+*.rtcache
+
+# Field captures and inspection archives
+/app/captures/
+
+# Temporary calibration/audit evidence
+/_audit_20261228/

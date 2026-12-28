@@ -1,0 +1,1128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>方圆钢管视觉检测控制台</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="inspection.css">
+  <link rel="stylesheet" href="daily_stats.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-block">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" role="img">
+            <path d="M8 12.5A4.5 4.5 0 0 1 12.5 8h15A4.5 4.5 0 0 1 32 12.5v15a4.5 4.5 0 0 1-4.5 4.5h-15A4.5 4.5 0 0 1 8 27.5z" />
+            <circle cx="20" cy="20" r="7" />
+            <path d="M20 13v14M13 20h14" />
+          </svg>
+        </div>
+        <div>
+          <div class="eyebrow">HIKROBOT MVS / LINE SCAN ACQUISITION</div>
+          <h1>方圆钢管视觉检测控制台</h1>
+          <p>MV-CL024-91GM · PHOTOELECTRIC TRIGGER · 4 CHANNELS</p>
+        </div>
+      </div>
+
+      <nav class="view-tabs" aria-label="视图切换">
+        <button class="view-tab active" id="singleViewTab" type="button">
+          <span class="tab-index">01</span> 单路监看
+        </button>
+        <button class="view-tab" id="quadViewTab" type="button">
+          <span class="tab-index">02</span> 四路监看
+        </button>
+        <button class="view-tab" id="unwrappedViewTab" type="button">
+          <span class="tab-index">03</span> 展开结果
+        </button>
+        <button class="view-tab" id="inspectionViewTab" type="button">
+          <span class="tab-index">04</span> 流水线检测<span class="tab-live-dot" id="inspectionTabDot" hidden aria-hidden="true"></span>
+        </button>
+        <button class="view-tab" id="dailyStatsViewTab" type="button">
+          <span class="tab-index">05</span> 每日统计
+        </button>
+      </nav>
+
+      <div class="top-status">
+        <div class="scope-badge"><span id="sdkBadgeDot"></span><span id="sdkBadgeText">MVS SDK 检测中</span></div>
+        <button class="topbar-fullscreen-btn" id="appFullscreenBtn" type="button" title="切换全屏显示" aria-pressed="false">
+          <svg class="fs-icon-enter" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+          <svg class="fs-icon-exit" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+          <span id="appFullscreenLabel">全屏显示</span>
+        </button>
+        <div class="clock-block">
+          <strong id="clockTime">--:--:--</strong>
+          <span id="clockDate">----/--/--</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-layout" id="consoleMainLayout">
+      <aside class="sidebar panel">
+        <div class="panel-heading">
+          <div>
+            <span class="section-kicker">CAMERA LIST</span>
+            <h2>海康相机通道</h2>
+          </div>
+          <span class="count-pill" id="onlineSummary">0 / 4 在线</span>
+        </div>
+
+        <div class="camera-toolbar">
+          <button class="icon-button" id="refreshBtn" type="button" title="重新枚举相机">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
+            刷新
+          </button>
+          <button class="icon-button primary-ghost" id="connectAllBtn" type="button" title="连接四台相机">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12h8M6 8h12a4 4 0 0 1 0 8H6a4 4 0 0 1 0-8z"/></svg>
+            全部连接
+          </button>
+          <button class="icon-button danger-ghost" id="disconnectAllBtn" type="button" title="断开全部相机">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 16 16M8 8H6a4 4 0 1 0 0 8h8m2-8h2a4 4 0 0 1 0 8"/></svg>
+            断开
+          </button>
+        </div>
+
+        <button class="mapping-entry-button" id="openCameraMappingBtn" type="button" title="按面对来料方向 12 点钟为 0° 逆时针绑定各角度相机序列号">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4v3M4 12h3M12 17v3M17 12h3"/><circle cx="12" cy="12" r="2.2"/></svg>
+          <span>序列号角度映射</span>
+          <span class="mapping-entry-tag">换机绑定</span>
+        </button>
+
+        <div class="camera-list" id="cameraList" aria-live="polite"></div>
+
+        <div class="sidebar-foot">
+          <div class="mini-section-title">采集流程</div>
+          <p>光电开关触发后，四台线阵相机按目标行频连续采线；钢管离开后补采指定时间，最终各自生成一张完整 PNG 图像。</p>
+          <div class="local-note"><span class="shield-dot"></span> 图像仅保存在本机</div>
+        </div>
+      </aside>
+
+      <section class="workspace panel">
+        <div class="workspace-toolbar">
+          <div class="channel-title">
+            <span class="live-indicator" id="stageLiveDot"></span>
+            <div>
+              <strong id="stageCameraName">cam_0</strong>
+              <span id="stageCameraDetail">等待连接 MVS 相机</span>
+            </div>
+          </div>
+
+          <div class="workspace-actions">
+            <button class="toolbar-button" id="previewBtn" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4l2-3h4l2 3h4v13H4z"/><circle cx="12" cy="13" r="4"/></svg>
+              开始实时预览
+            </button>
+            <button class="toolbar-button accent-button" id="acquireBtn" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/><circle cx="12" cy="12" r="8"/></svg>
+              开始触发采集
+            </button>
+          </div>
+        </div>
+
+        <div class="stage-wrap">
+          <div class="view-grid single" id="viewGrid"></div>
+          <section class="unwrapped-view hidden" id="unwrappedView">
+            <div class="unwrapped-toolbar">
+              <div class="unwrapped-title">
+                <span class="section-kicker">TUBE UNWRAP RESULT</span>
+                <strong>钢管侧面展开图</strong>
+                <span id="unwrappedMeta">等待第一根钢管采集结果</span>
+              </div>
+              <div class="unwrapped-actions">
+                <button type="button" id="unwrappedZoomOutBtn" title="缩小">−</button>
+                <button type="button" id="unwrappedFitBtn">适应宽度</button>
+                <button type="button" id="unwrappedZoomInBtn" title="放大">＋</button>
+                <button type="button" id="unwrappedOpenOutputBtn">打开目录</button>
+              </div>
+            </div>
+            <div class="unwrapped-scroll" id="unwrappedScroll">
+              <div class="unwrapped-image-stack" id="unwrappedImageStack">
+                <img id="unwrappedImage" alt="钢管四视角展开结果" hidden>
+              </div>
+              <div class="unwrapped-placeholder" id="unwrappedPlaceholder">
+                <span class="unwrapped-placeholder-mark">03</span>
+                <strong>暂无展开结果</strong>
+                <p>完成一次四路钢管采集后，这里会直接显示拼接后的侧面展开图。</p>
+              </div>
+            </div>
+          </section>
+          <div class="stage-corner top-left"></div>
+          <div class="stage-corner top-right"></div>
+          <div class="stage-corner bottom-left"></div>
+          <div class="stage-corner bottom-right"></div>
+          <div class="batch-flash" id="batchFlash">
+            <span>PIPE CAPTURED</span>
+            <strong>四路钢管图像已保存</strong>
+          </div>
+        </div>
+
+        <div class="capture-strip">
+          <div class="strip-stat">
+            <span>当前模式</span>
+            <strong id="currentModeLabel">空闲</strong>
+          </div>
+          <div class="strip-stat">
+            <span>已采钢管</span>
+            <strong id="pipeCount">0</strong>
+          </div>
+          <div class="strip-stat">
+            <span>已保存图像</span>
+            <strong id="savedCount">0</strong>
+          </div>
+          <div class="strip-stat wide">
+            <span>输出位置</span>
+            <strong id="outputPath">captures</strong>
+          </div>
+        </div>
+
+        <section class="capture-history">
+          <div class="capture-history-header">
+            <div>
+              <span class="section-kicker">CAPTURE HISTORY</span>
+              <strong>本次运行采集记录</strong>
+            </div>
+            <span class="history-summary" id="historySummary">0 根钢管 · 0 张图像</span>
+          </div>
+          <div class="capture-history-table">
+            <div class="history-row history-head-row">
+              <span>序号</span>
+              <span>文件夹名称</span>
+              <span>图像数量</span>
+              <span>状态</span>
+              <span>完成时间</span>
+            </div>
+            <div class="history-list" id="historyList">
+              <div class="history-empty" id="historyEmpty">尚未完成钢管采集</div>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <aside class="control-panel panel">
+        <div class="panel-heading compact">
+          <div>
+            <span class="section-kicker">ACQUISITION CONTROL</span>
+            <h2>采集参数</h2>
+          </div>
+          <span class="selected-chip" id="selectedIndexChip">CAM 0</span>
+        </div>
+
+        <div class="control-scroll">
+          <section class="control-section">
+            <div class="control-section-title">
+              <span>当前设备</span>
+              <div class="device-title-actions">
+                <button class="text-button device-remap-btn" id="quickRemapBtn" type="button" title="修改当前角度绑定的相机序列号">更换绑定</button>
+                <span class="tiny-status" id="controlDeviceState">等待连接</span>
+              </div>
+            </div>
+            <div class="device-identity">
+              <div class="device-glyph">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4l2-3h4l2 3h4v13H4z"/><circle cx="12" cy="13" r="4"/></svg>
+              </div>
+              <div>
+                <strong id="controlDeviceName">MV-CL024-91GM</strong>
+                <p id="controlDeviceSerial">0° · 12点钟 · SERIAL: DB0959183</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="control-section">
+            <div class="control-section-title">
+              <span>相机参数</span>
+              <span class="tiny-status" id="parameterState">未应用</span>
+            </div>
+
+            <label class="field">
+              <span>曝光时间 <em>μs</em></span>
+              <input id="exposureInput" type="number" min="1" max="1000000" step="1" value="182">
+            </label>
+            <label class="field">
+              <span>数字增益 <em>dB</em></span>
+              <input id="gainInput" type="number" min="-24" max="24" step="0.1" value="9.0" title="相机 DigitalShift：0 dB 不改变，+6 dB 约提高一倍亮度">
+            </label>
+            <label class="field">
+              <span>目标行频 <em>Hz</em></span>
+              <input id="lineRateInput" type="number" min="1" max="100000" step="1" value="4100">
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>触发源</span>
+                <select id="triggerSourceSelect">
+                  <option value="Line0" selected>硬件 Line0</option>
+                  <option value="Software">软件触发</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>触发极性</span>
+                <select id="polaritySelect">
+                  <option value="LevelLow" selected>低电平有效</option>
+                  <option value="LevelHigh">高电平有效</option>
+                  <option value="FallingEdge">下降沿</option>
+                  <option value="RisingEdge">上升沿</option>
+                </select>
+              </label>
+            </div>
+
+            <button class="wide-button outlined" id="applyParamsBtn" type="button">应用到当前相机</button>
+            <p class="helper-text">增益使用相机 DigitalShift：0 dB 为原始亮度，+6 dB 约提高一倍，范围 -24～+24 dB。每台相机独立应用参数；展开结果由 tube_unwrap 模块生成。</p>
+          </section>
+
+          <section class="control-section" aria-labelledby="unwrapSizeTitle">
+            <div class="control-section-title">
+              <span id="unwrapSizeTitle">展开图尺寸</span>
+              <span class="tiny-status" id="unwrapSizeActive">读取中</span>
+            </div>
+            <form id="unwrapSizeForm">
+              <label class="field">
+                <span>输出档位 <em>宽 × 高 · px</em></span>
+                <select id="unwrapSizePreset" disabled aria-describedby="unwrapSizeHint"></select>
+              </label>
+              <div class="field-row" id="unwrapCustomDims" hidden>
+                <label class="field"><span>宽 · 圆周 <em>px</em></span><input id="unwrapWidth" type="number" step="1" aria-describedby="unwrapSizeHint" required disabled></label>
+                <label class="field"><span>高 · 管长 <em>px</em></span><input id="unwrapHeight" type="number" step="1" aria-describedby="unwrapSizeHint" required disabled></label>
+              </div>
+              <p class="helper-text unwrap-size-hint" id="unwrapSizeHint"></p>
+              <button class="wide-button outlined" id="applyUnwrapSize" type="submit" disabled>保存展开尺寸</button>
+            </form>
+            <p class="helper-text">从下一根开始生效，四路原图不变。降档后请复核最小孔。</p>
+          </section>
+
+          <section class="control-section">
+            <div class="control-section-title">
+              <span>钢管触发采集</span>
+              <span class="tiny-status" id="acquisitionState">已停止</span>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>头部延迟 <em>ms</em></span>
+                <input id="headDelayInput" type="number" min="0" max="10000" step="1" value="0">
+              </label>
+              <label class="field">
+                <span>尾部补采 <em>ms</em></span>
+                <input id="tailDelayInput" type="number" min="0" max="10000" step="1" value="430">
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>无料确认 <em>ms</em></span>
+                <input id="noSignalInput" type="number" min="0" max="5000" step="1" value="80">
+              </label>
+              <label class="field">
+                <span>四路对齐等待 <em>ms</em></span>
+                <input id="streamAlignInput" type="number" min="0" max="5000" step="50" value="1000" title="收尾时等待四台相机最后一帧到齐，避免某一路少一帧。">
+              </label>
+            </div>
+            <button class="wide-button sequence-button" id="startAcquisitionBtn" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+              <span>开始等待光电触发</span>
+            </button>
+            <p class="helper-text">触发源为相机 Line0。每根钢管自动保存四张相机原图，并调用 tube_unwrap 生成四视角展开图。</p>
+          </section>
+
+          <section class="control-section storage-section">
+            <div class="control-section-title">
+              <span>保存位置</span>
+              <span class="tiny-status" id="storageState">本地目录</span>
+            </div>
+            <label class="field">
+              <span>图像根目录</span>
+              <input id="outputDirInput" type="text" value="captures">
+            </label>
+            <div class="field-row storage-actions">
+              <label class="field">
+                <span>钢管文件夹前缀</span>
+                <input id="folderPrefixInput" type="text" maxlength="80" value="pipe">
+              </label>
+              <button class="wide-button subtle" id="chooseOutputDirBtn" type="button">浏览目录</button>
+            </div>
+            <div class="storage-box">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v10H3z"/></svg>
+              <div>
+                <strong id="storageName">captures</strong>
+                <p id="storageSummaryNote">每根钢管按判别结果分目录存储</p>
+              </div>
+            </div>
+            <div class="capture-classify-box" id="captureClassifyBox" data-enabled="true">
+              <div class="capture-classify-head">
+                <span>按判别结果分类</span>
+                <button type="button" role="switch" aria-checked="true" class="capture-switch-btn" id="captureClassifyToggle">
+                  <span class="capture-switch-track" aria-hidden="true"><span class="capture-switch-thumb"></span></span>
+                  <span id="captureClassifyToggleText">已开启</span>
+                </button>
+              </div>
+              <div class="capture-classify-body" id="captureClassifyBody">
+                <label class="field">
+                  <span>分类规则</span>
+                  <select id="captureClassifyMode" aria-label="图片分类存储规则">
+                    <option value="status">按 5 种判别结果分目录</option>
+                    <option value="status_defect">判别结果 + 缺陷细类</option>
+                  </select>
+                </label>
+                <div class="capture-classify-checks">
+                  <label class="capture-classify-check">
+                    <input type="checkbox" id="captureClassifyByDate">
+                    <span>按日期分层</span>
+                  </label>
+                  <label class="capture-classify-check">
+                    <input type="checkbox" id="captureClassifyByTemplate">
+                    <span>按模板分层</span>
+                  </label>
+                </div>
+                <div class="capture-classify-preview" id="captureClassifyPreview" title="分类目录示例">captures\通过\pipe_xxx\</div>
+              </div>
+            </div>
+            <button class="wide-button subtle" id="openOutputBtn" type="button">打开图像保存目录</button>
+          </section>
+
+          <section class="event-section">
+            <div class="control-section-title">
+              <span>运行日志</span>
+              <button class="text-button" id="clearLogBtn" type="button">清空</button>
+            </div>
+            <div class="event-list" id="eventList"></div>
+          </section>
+        </div>
+      </aside>
+    </main>
+
+    <section class="inspection-view" id="inspectionView" aria-label="流水线检测" hidden>
+      <div class="inspection-workspace" id="inspectionWorkspace">
+        <aside class="inspection-history-panel panel" id="pipeHistoryPanel" aria-label="历史检测记录">
+          <div class="panel-heading inspection-history-heading">
+            <div>
+              <span class="section-kicker">INSPECTION HISTORY</span>
+              <h2>历史检测记录</h2>
+            </div>
+            <div class="inspection-history-head-actions">
+              <span class="count-pill" id="pipeHistoryCount">0 条</span>
+              <button type="button" class="history-icon-btn" id="pipeHistoryRefreshBtn" title="立即刷新历史检测记录（已自动更新）" aria-label="刷新历史检测记录">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
+              </button>
+              <button type="button" class="history-icon-btn" id="pipeHistoryCollapseBtn" title="收起历史面板" aria-label="收起历史面板">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="inspection-history-livebar">
+            <span class="history-live-indicator" id="pipeHistoryModeBadge" data-mode="live">实时跟踪</span>
+            <button type="button" class="history-return-live-btn" id="pipeHistoryReturnLiveBtn" hidden>返回实时检测</button>
+          </div>
+
+          <div class="inspection-history-stats" id="pipeHistoryStats" aria-label="历史结果统计">
+            <span class="hstat ok">通过 <strong id="pipeHistoryPassCount">0</strong></span>
+            <span class="hstat fail">不通过 <strong id="pipeHistoryFailCount">0</strong></span>
+            <span class="hstat mismatch">未匹配 <strong id="pipeHistoryMismatchCount">0</strong></span>
+            <span class="hstat review">复核 <strong id="pipeHistoryReviewCount">0</strong></span>
+            <span class="hstat error">失败 <strong id="pipeHistoryErrorCount">0</strong></span>
+          </div>
+
+          <div class="inspection-history-filters" id="pipeHistoryFilters" role="tablist" aria-label="按结果筛选">
+            <button type="button" role="tab" data-history-status="" aria-selected="true" class="active">全部</button>
+            <button type="button" role="tab" data-history-status="pass" aria-selected="false">通过</button>
+            <button type="button" role="tab" data-history-status="fail" aria-selected="false">不通过</button>
+            <button type="button" role="tab" data-history-status="mismatch" aria-selected="false">未匹配</button>
+            <button type="button" role="tab" data-history-status="review" aria-selected="false">待复核</button>
+            <button type="button" role="tab" data-history-status="error" aria-selected="false">失败</button>
+          </div>
+
+          <div class="inspection-history-search-wrap">
+            <input type="search" id="pipeHistorySearch" placeholder="搜索批次号、模板名、原因..." autocomplete="off" aria-label="搜索历史检测记录">
+            <button type="button" class="history-batch-toggle" id="pipeHistoryBatchBtn" aria-pressed="false" title="批量选择并删除历史记录">批量</button>
+          </div>
+
+          <div class="inspection-history-batchbar" id="pipeHistoryBatchBar" hidden>
+            <label class="history-batch-selectall">
+              <input type="checkbox" id="pipeHistorySelectAll">
+              <span id="pipeHistorySelectedCount">已选 0 条</span>
+            </label>
+            <div class="history-batch-actions">
+              <button type="button" class="history-danger-btn" id="pipeHistoryBatchDeleteBtn" disabled>删除所选</button>
+              <button type="button" id="pipeHistoryBatchCancelBtn">完成</button>
+            </div>
+          </div>
+
+          <div class="history-delete-confirm" id="pipeHistoryDeleteConfirm" hidden>
+            <p id="pipeHistoryDeleteConfirmText"></p>
+            <div>
+              <button type="button" class="history-danger-btn" id="pipeHistoryConfirmDeleteBtn">确认删除</button>
+              <button type="button" id="pipeHistoryCancelDeleteBtn">取消</button>
+            </div>
+          </div>
+
+          <div class="inspection-history-list" id="pipeHistoryList" role="listbox" aria-label="历史检测列表">
+            <div class="inspection-history-empty">正在读取历史检测记录...</div>
+          </div>
+        </aside>
+
+        <section class="inspection-viewer panel" aria-labelledby="inspectionViewerTitle">
+          <header class="inspection-viewer-header">
+            <div class="inspection-viewer-left">
+              <button type="button" class="history-expand-btn" id="pipeHistoryExpandBtn" hidden title="展开历史检测记录">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                历史记录
+              </button>
+              <div class="inspection-viewer-title">
+                <h2 id="inspectionViewerTitle">钢管展开图</h2>
+                <p id="pipeImageMeta"></p>
+              </div>
+            </div>
+            <div class="inspection-viewer-controls">
+              <div class="inspection-mode-tabs" role="tablist" aria-label="视图模式">
+                <button type="button" role="tab" id="pipeCurrentTabBtn" data-view-mode="current" aria-selected="true" class="active">本次检测</button>
+                <button type="button" role="tab" data-view-mode="template" aria-selected="false" disabled>模板视图</button>
+                <button type="button" role="tab" data-view-mode="compare" aria-selected="false" disabled>模板对比</button>
+              </div>
+              <div class="inspection-zoom" role="group" aria-label="展开图缩放">
+                <button type="button" data-zoom="fit" disabled>整管</button>
+                <button type="button" data-zoom="fit-width" disabled>适宽</button>
+                <button type="button" data-zoom="actual" disabled>原像素</button>
+                <button type="button" data-zoom="out" aria-label="缩小" disabled>−</button>
+                <button type="button" data-zoom="in" aria-label="放大" disabled>＋</button>
+              </div>
+            </div>
+          </header>
+
+          <div class="inspection-history-banner" id="pipeHistoryBanner" hidden>
+            <div class="history-banner-info">
+              <span class="history-banner-tag">历史回看</span>
+              <strong id="pipeHistoryBannerText"></strong>
+              <span id="pipeHistoryBannerMeta"></span>
+            </div>
+            <div class="history-banner-actions">
+              <button type="button" id="pipeHistoryPrevBtn" title="上一条（更新）">‹ 上一条</button>
+              <button type="button" id="pipeHistoryNextBtn" title="下一条（更早）">下一条 ›</button>
+              <button type="button" class="history-enroll-btn" id="pipeHistoryEnrollBtn" title="将该历史记录直接录入为检测模板" disabled>录入为模板</button>
+              <button type="button" id="pipeHistoryOpenFolderBtn" title="在资源管理器中打开该批次目录">打开目录</button>
+              <button type="button" class="history-danger-btn" id="pipeHistoryDeleteBtn" title="删除该历史检测记录及批次目录">删除记录</button>
+              <button type="button" class="history-banner-live-btn" id="pipeHistoryBackToLiveBtn">返回实时检测</button>
+            </div>
+          </div>
+
+          <div class="history-banner-delete-confirm" id="pipeHistoryBannerDeleteConfirm" hidden>
+            <span id="pipeHistoryBannerDeleteText"></span>
+            <div class="history-banner-actions">
+              <button type="button" class="history-danger-btn" id="pipeHistoryBannerConfirmDeleteBtn">确认删除</button>
+              <button type="button" id="pipeHistoryBannerCancelDeleteBtn">取消</button>
+            </div>
+          </div>
+
+          <div class="inspection-stage" id="pipeViewerStage" data-mode="current">
+            <div class="inspection-pane" id="templatePane" hidden>
+              <div class="inspection-pane-bar">
+                <div class="inspection-pane-heading">
+                  <strong id="templatePaneTitle">模板分割</strong>
+                  <span id="templatePaneMeta"></span>
+                </div>
+                <label class="inspection-inline-toggle" id="templateFlipWrap" hidden>
+                  <input type="checkbox" id="templateFollowFlip" checked>
+                  <span>跟随本次掉头方向</span>
+                </label>
+              </div>
+              <div class="inspection-scroll" id="templateImageScroll" tabindex="0" aria-label="模板展开图滚动区域">
+                <div class="inspection-image-stack" id="templateImageStack">
+                  <img id="templateImage" alt="模板钢管展开图" hidden>
+                  <canvas id="templateOverlay" aria-hidden="true" hidden></canvas>
+                </div>
+                <div class="inspection-placeholder" id="templateImagePlaceholder">
+                  <strong>未选择模板</strong>
+                  <p>请先录入或在右侧选择一个检测模板。</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="inspection-pane" id="currentPane">
+              <div class="inspection-pane-bar" id="currentPaneBar" hidden>
+                <div class="inspection-pane-heading">
+                  <strong id="currentPaneTitle">本次分割</strong>
+                  <span id="currentPaneMeta"></span>
+                </div>
+                <label class="inspection-inline-toggle" id="compareRefWrap">
+                  <input type="checkbox" id="showRefOverlay" checked>
+                  <span>叠加模板参考轮廓</span>
+                </label>
+              </div>
+              <div class="inspection-scroll" id="pipeImageScroll" tabindex="0" aria-label="展开图滚动区域">
+                <div class="inspection-image-stack" id="pipeImageStack">
+                  <img id="pipeUnwrappedImage" alt="当前钢管展开图" hidden>
+                  <canvas id="pipeInspectionOverlay" aria-hidden="true" hidden></canvas>
+                </div>
+                <div class="inspection-placeholder" id="pipeImagePlaceholder">
+                  <strong>暂无展开图</strong>
+                  <p>点击“开启流水线检测”自动开始检测，点击“采集新样管”可在本页直接录入模板，也可点击左侧历史记录查看或设为模板。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <details class="inspection-compare-drawer" id="pipeCompareDrawer" hidden>
+            <summary>
+              <span id="pipeCompareDrawerTitle">孔洞对比明细</span>
+              <span id="pipeCompareDrawerSummary" class="compare-drawer-summary"></span>
+            </summary>
+            <div class="inspection-compare-table-wrap">
+              <table class="inspection-compare-table">
+                <thead id="pipeCompareHead"></thead>
+                <tbody id="pipeCompareBody"></tbody>
+              </table>
+            </div>
+          </details>
+
+          <div class="inspection-legend" aria-label="掩膜图例">
+            <span class="legend-ok">合格孔</span>
+            <span class="legend-mismatch">未匹配孔</span>
+            <span class="legend-review">待复核孔</span>
+            <span class="legend-defect">异常孔</span>
+            <span class="legend-missing">漏孔位置</span>
+            <span class="legend-slug">孔片未脱落</span>
+            <span class="legend-paint">白漆字</span>
+            <span class="legend-cut">切割痕迹</span>
+            <span class="legend-template">模板参考轮廓</span>
+            <label class="inspection-legend-toggle" id="currentRefToggleWrap" hidden>
+              <input type="checkbox" id="showCurrentRefOverlay">
+              <span>叠加模板轮廓</span>
+            </label>
+          </div>
+        </section>
+
+        <aside class="inspection-sidebar" aria-label="判定与设置">
+          <section class="inspection-panel panel" aria-labelledby="inspectionResultTitle">
+            <div class="inspection-panel-head">
+              <div class="inspection-panel-head-title">
+                <h2 id="inspectionResultTitle">判定结果</h2>
+                <span class="verdict-source-badge" id="pipeVerdictSourceBadge" hidden>历史记录</span>
+              </div>
+              <div class="inspection-panel-head-right">
+                <button type="button" class="voice-quick-badge" id="pipeVoiceQuickBadge" title="点击切换语音播报开关" aria-pressed="true">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path class="voice-wave" d="M15.5 8.5a5 5 0 0 1 0 7M18.8 5.8a9 9 0 0 1 0 12.4"/></svg>
+                  <span id="pipeVoiceQuickLabel">语音开</span>
+                </button>
+                <span id="pipeLineState" class="inspection-line-state">正在读取状态</span>
+              </div>
+            </div>
+            <div id="pipeInspectionStatus" class="inspection-status" role="status">
+              <strong id="pipeVerdict">正在读取检测设置</strong>
+              <p id="pipeVerdictDetail" hidden></p>
+              <div id="pipeVerdictAction" class="inspection-action" hidden>
+                <span class="inspection-action-label">处理措施</span>
+                <p id="pipeVerdictActionText"></p>
+                <p id="pipeVerdictActionNote" class="inspection-action-note" hidden></p>
+              </div>
+            </div>
+          </section>
+
+          <section class="inspection-panel panel" aria-labelledby="inspectionControlsTitle">
+            <h2 id="inspectionControlsTitle">检测设置</h2>
+            <div class="inspection-fields">
+              <label for="pipeTemplateSelect">检测模板</label>
+              <select id="pipeTemplateSelect" disabled>
+                <option value="">请选择模板</option>
+              </select>
+              <p id="pipeDebugTemplateHint" class="inspection-hint" hidden>仅供调试。检出任何孔洞或表面异常均不通过，生产前请切换样管模板。</p>
+              <div class="template-actions">
+                <button id="pipeViewTemplate" type="button" disabled>查看模板</button>
+                <button id="pipeCompareTemplate" type="button" disabled>对比本次</button>
+                <button id="pipeDeleteTemplate" class="danger-button" type="button" disabled>删除模板</button>
+              </div>
+              <div id="pipeDeleteConfirm" class="inspection-delete-confirm" hidden>
+                <p id="pipeDeleteConfirmText"></p>
+                <div>
+                  <button id="pipeConfirmDeleteBtn" class="danger-button" type="button">确认删除</button>
+                  <button id="pipeCancelDeleteBtn" type="button">取消</button>
+                </div>
+              </div>
+              <div class="template-enroll-section" id="pipeTemplateEnrollSection">
+                <div class="template-enroll-head">
+                  <span>模板录入</span>
+                  <span class="template-enroll-badge" id="pipeEnrollStateBadge" hidden>等待样管</span>
+                </div>
+                <div class="template-enroll-actions">
+                  <button id="pipeSampleCaptureBtn" class="enroll-capture-button" type="button" disabled title="直接连接相机并等待光电触发采集一根合格样管，采完自动停采">采集新样管</button>
+                  <button id="pipeRecordTemplate" type="button" disabled>录入当前样管</button>
+                </div>
+                <div id="pipeSampleCaptureBox" class="inspection-sample-box" hidden>
+                  <div class="sample-box-head">
+                    <span class="sample-pulse-dot" aria-hidden="true"></span>
+                    <strong id="pipeSampleBoxTitle">等待合格样管过线…</strong>
+                  </div>
+                  <p id="pipeSampleBoxDetail">已自动启动四路光电触发采集，请送入一根合格样管；生成展开图后将自动停采并显示供确认。</p>
+                  <div class="sample-box-actions">
+                    <button id="pipeSampleRetryBtn" class="enroll-capture-button" type="button" hidden>重新采集</button>
+                    <button id="pipeSampleCancelBtn" type="button">取消采集</button>
+                  </div>
+                </div>
+                <form id="pipeTemplateForm" class="inspection-enroll" hidden>
+                  <div class="enroll-source-row">
+                    <span class="enroll-source-tag" id="pipeEnrollSourceTag">当前样管</span>
+                    <span class="enroll-source-id" id="pipeEnrollSourceId"></span>
+                  </div>
+                  <p class="enroll-source-note" id="pipeEnrollSourceNote" hidden></p>
+                  <label for="pipeTemplateName">合格样管模板名</label>
+                  <input id="pipeTemplateName" name="name" required maxlength="60" placeholder="例如：型号A-15孔" autocomplete="off">
+                  <div class="enroll-form-actions">
+                    <button type="submit" class="enroll-confirm-button">确认录入</button>
+                    <button id="pipeRecaptureSample" type="button" hidden>重新采集</button>
+                    <button id="pipeCancelTemplate" type="button">取消</button>
+                  </div>
+                </form>
+                <p class="inspection-hint">支持在本页直接采集合格样管，或从左侧历史记录录入模板，无需切回采图页。</p>
+              </div>
+              <label for="pipeInferenceBackend">推理设备</label>
+              <select id="pipeInferenceBackend" disabled>
+                <option value="cpu">CPU</option>
+                <option value="tensorrt">GPU · TensorRT FP16</option>
+              </select>
+              <button class="inspection-toggle" id="pipeInspectionToggle" type="button" aria-pressed="false" disabled>开启流水线检测</button>
+              <p class="inspection-hint">开启后将自动连接相机并启动触发采集，无需先切回采图页手动开启。</p>
+            </div>
+            <details class="inspection-limits">
+              <summary>对齐限位与孔洞公差</summary>
+              <form id="pipeInspectionLimits">
+                <label>圆周转角 ±° <input name="max_rotation_deg" type="number" min="0" max="180" step="0.1" required disabled></label>
+                <label>轴向平移 ±% <input name="max_axial_pct" type="number" min="0" max="25" step="0.01" required disabled></label>
+                <label>孔位偏差 % <input name="position_pct" type="number" min="0.01" max="5" step="0.01" required disabled></label>
+                <label>面积偏差 % <input name="size_pct" type="number" min="0" max="100" step="0.1" required disabled></label>
+                <label>最小形状重叠 % <input name="shape_iou" type="number" min="0" max="100" step="0.1" required disabled></label>
+                <button type="submit" disabled>保存公差</button>
+              </form>
+            </details>
+          </section>
+
+          <section class="inspection-panel panel inspection-voice-panel" id="pipeVoicePanel" aria-labelledby="inspectionVoiceTitle">
+            <div class="inspection-panel-head">
+              <div class="inspection-panel-head-title">
+                <h2 id="inspectionVoiceTitle">语音播报</h2>
+              </div>
+              <button type="button" role="switch" aria-checked="true" class="voice-switch-btn" id="pipeVoiceToggle">
+                <span class="voice-switch-track" aria-hidden="true"><span class="voice-switch-thumb"></span></span>
+                <span id="pipeVoiceToggleText">已开启</span>
+              </button>
+            </div>
+            <div class="inspection-voice-body" id="pipeVoiceBody">
+              <label class="voice-field-label" for="pipeVoiceDevice">声音输出设备</label>
+              <div class="voice-device-row">
+                <select id="pipeVoiceDevice" aria-label="选择电脑声音输出设备">
+                  <option value="">正在读取电脑音频设备…</option>
+                </select>
+                <button type="button" class="voice-refresh-btn" id="pipeVoiceRefreshBtn" title="重新读取电脑声音输出设备" aria-label="刷新音频输出设备">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
+                </button>
+              </div>
+              <div class="voice-volume-row">
+                <label class="voice-volume-label" for="pipeVoiceVolume">播报音量</label>
+                <input type="range" id="pipeVoiceVolume" min="0" max="100" step="5" value="100" aria-label="语音播报音量">
+                <span class="voice-volume-value" id="pipeVoiceVolumeValue">100%</span>
+              </div>
+              <div class="voice-test-actions">
+                <button type="button" id="pipeVoiceTestPassBtn">试听“通过”</button>
+                <button type="button" id="pipeVoiceTestFailBtn">试听“不通过”</button>
+              </div>
+              <p class="inspection-hint voice-hint" id="pipeVoiceHint">检测结果生成后自动播报通过与否。</p>
+            </div>
+          </section>
+
+          <section class="inspection-panel panel inspection-storage-panel" id="pipeStoragePanel" aria-labelledby="inspectionStorageTitle">
+            <div class="inspection-panel-head">
+              <h2 id="inspectionStorageTitle">保存位置</h2>
+              <span class="inspection-storage-tag" id="pipeStorageModeTag">按结果分类</span>
+            </div>
+            <div class="inspection-storage">
+              <div class="inspection-storage-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7h7l2 2h9v10H3z"/>
+                </svg>
+                <span id="pipeOutputPath" title="captures">captures</span>
+              </div>
+              <div class="inspection-storage-actions">
+                <button id="pipeChooseOutputBtn" type="button">更改目录</button>
+                <button id="pipeOpenOutputBtn" type="button">打开目录</button>
+              </div>
+              <div class="inspection-classify-box" id="pipeClassifyBox" data-enabled="true">
+                <div class="inspection-classify-head">
+                  <span class="inspection-classify-title">按判别结果分类存储</span>
+                  <button type="button" role="switch" aria-checked="true" class="voice-switch-btn" id="pipeClassifyToggle">
+                    <span class="voice-switch-track" aria-hidden="true"><span class="voice-switch-thumb"></span></span>
+                    <span id="pipeClassifyToggleText">已开启</span>
+                  </button>
+                </div>
+                <div class="inspection-classify-body" id="pipeClassifyBody">
+                  <label class="voice-field-label" for="pipeClassifyMode">分类规则</label>
+                  <select id="pipeClassifyMode" aria-label="图片分类存储规则">
+                    <option value="status">按 5 种判别结果（通过/不通过/未匹配/复核/失败）</option>
+                    <option value="status_defect">判别结果 + 缺陷细类（不通过按具体缺陷细分）</option>
+                  </select>
+                  <div class="inspection-classify-checks">
+                    <label class="inspection-classify-check">
+                      <input type="checkbox" id="pipeClassifyByDate">
+                      <span>按日期分层</span>
+                    </label>
+                    <label class="inspection-classify-check">
+                      <input type="checkbox" id="pipeClassifyByTemplate">
+                      <span>按模板分层</span>
+                    </label>
+                  </div>
+                  <div class="inspection-classify-preview" id="pipeClassifyPreview" title="分类目录示例">captures\通过\pipe_xxx\</div>
+                  <p class="inspection-hint" id="pipeClassifyHint">检测完成后自动归类整管目录（含四路原图、展开图与结果），修改从下一根生效。</p>
+                </div>
+              </div>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </section>
+
+    <section class="daily-view" id="dailyStatsView" aria-label="每日良品率统计" hidden>
+      <div class="daily-scroll">
+        <div class="daily-container">
+          <header class="daily-toolbar">
+            <div class="daily-toolbar-left">
+              <div class="daily-title-group">
+                <h2>每日良品率看板</h2>
+                <span class="daily-date-subtitle" id="dailyDateSubtitle">正在加载…</span>
+              </div>
+              <div class="daily-date-controls" role="group" aria-label="日期切换">
+                <button type="button" class="daily-nav-btn" id="dailyPrevDayBtn" title="前一天" aria-label="前一天">‹</button>
+                <input type="date" id="dailyDateInput" aria-label="选择统计日期">
+                <button type="button" class="daily-nav-btn" id="dailyNextDayBtn" title="后一天" aria-label="后一天">›</button>
+                <button type="button" class="daily-today-btn" id="dailyTodayBtn">今日</button>
+              </div>
+              <div class="daily-quick-dates" id="dailyQuickDates" aria-label="最近生产日快速切换"></div>
+            </div>
+
+            <div class="daily-toolbar-right">
+              <span class="daily-sync-pill" id="dailySyncPill" data-live="true">
+                <span class="daily-sync-dot" aria-hidden="true"></span>
+                <span id="dailySyncText">实时统计中</span>
+              </span>
+              <button type="button" class="daily-action-btn" id="dailyRefreshBtn" title="立即刷新当日统计">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
+                <span>刷新</span>
+              </button>
+              <button type="button" class="daily-action-btn" id="dailyExportBtn" title="导出当日全部检测明细为 CSV">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+                <span>导出 CSV</span>
+              </button>
+              <button type="button" class="daily-action-btn primary" id="dailyPopoutBtn" title="在新窗口独立打开每日良品率大屏">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"/></svg>
+                <span>独立窗口</span>
+              </button>
+              <button type="button" class="daily-action-btn" id="dailyBackConsoleBtn" hidden title="返回主控制台流水线检测">
+                <span>返回主控制台</span>
+              </button>
+              <button type="button" class="daily-action-btn" id="dailyFullscreenBtn" title="切换全屏大屏展示">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+                <span>全屏看板</span>
+              </button>
+            </div>
+          </header>
+
+          <section class="daily-empty-card" id="dailyEmptyCard" hidden>
+            <div class="daily-empty-copy">
+              <h3 id="dailyEmptyTitle">今日尚未产生检测记录</h3>
+              <p id="dailyEmptyDesc">开启「04 流水线检测」并开始过管后，每根钢管的判定结果都会自动实时汇总到本界面。</p>
+            </div>
+            <div class="daily-empty-actions">
+              <button type="button" class="daily-action-btn primary" id="dailyEmptyJumpLatestBtn" hidden>查看最近生产日</button>
+              <button type="button" class="daily-action-btn" id="dailyEmptyGoInspectionBtn">前往流水线检测</button>
+            </div>
+          </section>
+
+          <section class="daily-hero-band" id="dailyHeroBand" hidden>
+            <div class="daily-card daily-hero-gauge-card" id="dailyGaugeCard" data-tier="high">
+              <div class="daily-gauge-layout">
+                <div class="daily-gauge-wrap">
+                  <svg class="daily-gauge-svg" viewBox="0 0 200 200" aria-hidden="true">
+                    <circle class="daily-gauge-track" cx="100" cy="100" r="78"
+                      stroke-dasharray="367.57 490.09"
+                      transform="rotate(135 100 100)" />
+                    <circle class="daily-gauge-arc" id="dailyGaugeArc" cx="100" cy="100" r="78"
+                      stroke-dasharray="367.57 490.09"
+                      stroke-dashoffset="367.57"
+                      transform="rotate(135 100 100)" />
+                  </svg>
+                  <div class="daily-gauge-center">
+                    <div class="daily-gauge-value" id="dailyGaugeValue">--</div>
+                    <div class="daily-gauge-caption">总体良品率</div>
+                  </div>
+                </div>
+                <div class="daily-hero-aside">
+                  <div class="daily-hero-heading">
+                    <h3 id="dailyHeroTitle">今日总体良品率</h3>
+                    <p class="daily-hero-sub" id="dailyHeroSub"></p>
+                  </div>
+                  <div class="daily-delta-row" id="dailyDeltaRow"></div>
+                  <div class="daily-streak-box" id="dailyStreakBox"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="daily-card daily-hero-ledger-card">
+              <div class="daily-kpi-strip">
+                <div class="daily-kpi-cell">
+                  <span class="daily-kpi-label">当日检测总数</span>
+                  <div class="daily-kpi-value-row">
+                    <strong class="daily-kpi-num" id="dailyKpiTotal">0</strong>
+                    <span class="daily-kpi-unit">根</span>
+                  </div>
+                  <span class="daily-kpi-note" id="dailyKpiTotalNote"></span>
+                </div>
+                <div class="daily-kpi-cell">
+                  <span class="daily-kpi-label">通过（良品）</span>
+                  <div class="daily-kpi-value-row">
+                    <strong class="daily-kpi-num pass" id="dailyKpiPass">0</strong>
+                    <span class="daily-kpi-unit">根</span>
+                  </div>
+                  <span class="daily-kpi-note" id="dailyKpiPassNote"></span>
+                </div>
+                <div class="daily-kpi-cell">
+                  <span class="daily-kpi-label">异常 / 不通过</span>
+                  <div class="daily-kpi-value-row">
+                    <strong class="daily-kpi-num nonpass" id="dailyKpiNonPass">0</strong>
+                    <span class="daily-kpi-unit">根</span>
+                  </div>
+                  <span class="daily-kpi-note" id="dailyKpiNonPassNote"></span>
+                </div>
+                <div class="daily-kpi-cell">
+                  <span class="daily-kpi-label">平均检测耗时</span>
+                  <div class="daily-kpi-value-row">
+                    <strong class="daily-kpi-num speed" id="dailyKpiSpeed">—</strong>
+                    <span class="daily-kpi-unit">ms</span>
+                  </div>
+                  <span class="daily-kpi-note" id="dailyKpiSpeedNote"></span>
+                </div>
+              </div>
+
+              <div class="daily-composition">
+                <div class="daily-comp-bar" id="dailyCompBar" aria-label="检测结果构成比例"></div>
+                <div class="daily-comp-legend" id="dailyCompLegend"></div>
+              </div>
+
+              <div class="daily-hero-foot">
+                <div class="daily-hero-foot-group" id="dailyHeroFootLeft"></div>
+                <div class="daily-hero-foot-group" id="dailyHeroFootRight"></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="daily-analytics-band" id="dailyAnalyticsBand" hidden>
+            <article class="daily-card">
+              <div class="daily-card-head">
+                <div>
+                  <h3>分时段产出与良品率</h3>
+                </div>
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                  <span class="daily-card-meta" id="dailyHourlyMeta"></span>
+                  <div class="daily-seg-tabs" role="tablist" aria-label="时段范围">
+                    <button type="button" role="tab" data-hourly-scope="active" aria-selected="true" class="active">作业时段</button>
+                    <button type="button" role="tab" data-hourly-scope="all" aria-selected="false">全天 24 小时</button>
+                  </div>
+                </div>
+              </div>
+              <div class="daily-card-body">
+                <div class="daily-chart-stage" id="dailyHourlyChartStage">
+                  <div class="daily-chart-tooltip" id="dailyHourlyTooltip" hidden></div>
+                </div>
+                <div class="daily-chart-legend">
+                  <span><i class="daily-legend-swatch" style="background:#58e0b5"></i>通过</span>
+                  <span><i class="daily-legend-swatch" style="background:#ff6b78"></i>不通过</span>
+                  <span><i class="daily-legend-swatch" style="background:#9b92ff"></i>模板不匹配</span>
+                  <span><i class="daily-legend-swatch" style="background:#efc36c"></i>待复核</span>
+                  <span><i class="daily-legend-swatch" style="background:#d46d79"></i>失败</span>
+                  <span><i class="daily-legend-line"></i>时段良品率 (%)</span>
+                </div>
+              </div>
+            </article>
+
+            <article class="daily-card">
+              <div class="daily-card-head">
+                <h3>异常与缺陷构成</h3>
+                <span class="daily-card-meta" id="dailyIssuesMeta"></span>
+              </div>
+              <div class="daily-card-body" id="dailyIssuesBody"></div>
+            </article>
+          </section>
+
+          <section class="daily-breakdown-band" id="dailyBreakdownBand" hidden>
+            <article class="daily-card" id="dailyTemplatesCard">
+              <div class="daily-card-head">
+                <h3>各模板良品率明细</h3>
+                <span class="daily-card-meta" id="dailyTemplatesMeta"></span>
+              </div>
+              <div class="daily-card-body" id="dailyTemplatesBody"></div>
+            </article>
+
+            <article class="daily-card">
+              <div class="daily-card-head">
+                <h3>近期生产日趋势</h3>
+                <span class="daily-card-meta" id="dailyTrendMeta"></span>
+              </div>
+              <div class="daily-card-body">
+                <div class="daily-trend-bars" id="dailyTrendBars"></div>
+              </div>
+            </article>
+          </section>
+
+          <article class="daily-card" id="dailyLedgerCard" hidden>
+            <div class="daily-card-head">
+              <div>
+                <h3>当日检测记录</h3>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <span class="daily-card-meta">点击任意记录可跳转查看展开图</span>
+                <div class="daily-seg-tabs" role="tablist" aria-label="记录筛选">
+                  <button type="button" role="tab" data-ledger-filter="anomalies" aria-selected="true" class="active">仅看异常</button>
+                  <button type="button" role="tab" data-ledger-filter="all" aria-selected="false">全部记录</button>
+                </div>
+              </div>
+            </div>
+            <div class="daily-card-body" id="dailyLedgerBody"></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <footer class="statusbar">
+      <div class="status-left">
+        <span class="status-dot" id="footerDot"></span>
+        <span id="footerStatus">正在初始化海康 MVS SDK</span>
+      </div>
+      <div class="status-center">
+        <span>模式 <strong id="footerMode">空闲</strong></span>
+        <span>相机 <strong id="footerOnline">0 / 4</strong></span>
+        <span>钢管 <strong id="footerPipes">0</strong></span>
+      </div>
+      <div class="status-right">
+        <span id="footerDirectory">输出：captures</span>
+        <span class="build-label">HIKROBOT CAPTURE v1.0</span>
+      </div>
+    </footer>
+  </div>
+
+  <div class="mapping-modal-backdrop" id="cameraMappingModal" hidden role="dialog" aria-modal="true" aria-labelledby="cameraMappingTitle">
+    <div class="mapping-modal panel">
+      <header class="mapping-modal-head">
+        <div>
+          <span class="section-kicker">CAMERA SERIAL MAPPING</span>
+          <h2 id="cameraMappingTitle">相机序列号角度映射</h2>
+          <p class="mapping-modal-sub" id="cameraMappingRef">基准：面对来料方向，12 点钟为 0°（cam_0），逆时针每 90° 依次为 90°、180°、270°</p>
+        </div>
+        <button type="button" class="mapping-close-btn" id="closeCameraMappingBtn" aria-label="关闭窗口">×</button>
+      </header>
+
+      <div class="mapping-lock-banner" id="mappingLockBanner" hidden></div>
+
+      <div class="mapping-modal-body">
+        <div class="mapping-visual-col">
+          <div class="mapping-diagram-card">
+            <div class="mapping-card-head">
+              <span>面对来料方向 · 角度基准图</span>
+              <span class="mapping-ccw-pill">逆时针 +90°</span>
+            </div>
+            <div class="mapping-ring-wrap">
+              <svg class="mapping-ring-svg" viewBox="0 0 286 266" aria-hidden="true">
+                <defs>
+                  <marker id="ccwArrowHead" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#68e3c2"></path>
+                  </marker>
+                </defs>
+                <circle cx="143" cy="133" r="78" class="ring-orbit"></circle>
+                <path d="M 116 69 A 70 70 0 0 0 79 106" class="ring-ccw-arc" marker-end="url(#ccwArrowHead)"></path>
+                <path d="M 79 160 A 70 70 0 0 0 116 197" class="ring-ccw-arc" marker-end="url(#ccwArrowHead)"></path>
+                <path d="M 170 197 A 70 70 0 0 0 207 160" class="ring-ccw-arc" marker-end="url(#ccwArrowHead)"></path>
+                <path d="M 207 106 A 70 70 0 0 0 170 69" class="ring-ccw-arc" marker-end="url(#ccwArrowHead)"></path>
+                <circle cx="143" cy="133" r="34" class="ring-pipe-outer"></circle>
+                <circle cx="143" cy="133" r="24" class="ring-pipe-inner"></circle>
+                <circle cx="143" cy="133" r="3.5" class="ring-pipe-center"></circle>
+                <text x="143" y="121" text-anchor="middle" class="ring-center-title">面对来料</text>
+                <text x="143" y="151" text-anchor="middle" class="ring-center-sub">逆时针</text>
+              </svg>
+              <button type="button" class="ring-node ring-node-0 active" data-mapping-slot="0" id="ringNode0">
+                <span class="ring-node-head"><i class="ring-dot"></i><strong>0°</strong><em>12点</em></span>
+                <span class="ring-node-serial" id="ringSerial0">--</span>
+              </button>
+              <button type="button" class="ring-node ring-node-90" data-mapping-slot="1" id="ringNode1">
+                <span class="ring-node-head"><i class="ring-dot"></i><strong>90°</strong><em>9点</em></span>
+                <span class="ring-node-serial" id="ringSerial1">--</span>
+              </button>
+              <button type="button" class="ring-node ring-node-180" data-mapping-slot="2" id="ringNode2">
+                <span class="ring-node-head"><i class="ring-dot"></i><strong>180°</strong><em>6点</em></span>
+                <span class="ring-node-serial" id="ringSerial2">--</span>
+              </button>
+              <button type="button" class="ring-node ring-node-270" data-mapping-slot="3" id="ringNode3">
+                <span class="ring-node-head"><i class="ring-dot"></i><strong>270°</strong><em>3点</em></span>
+                <span class="ring-node-serial" id="ringSerial3">--</span>
+              </button>
+            </div>
+            <p class="mapping-diagram-note">点击任意角度节点定位该通道；更换摄像头后输入新序列号并点击「绑定」即可生效。</p>
+          </div>
+
+          <div class="mapping-discovered-card">
+            <div class="mapping-card-head">
+              <span>MVS 在线发现设备 <em id="mappingDiscoveredCount">0 台</em></span>
+              <button type="button" class="mapping-mini-btn" id="mappingRefreshDevicesBtn">刷新设备</button>
+            </div>
+            <div class="mapping-discovered-hint" id="mappingTargetHint">点击下方在线设备，可快速填入当前选中的 <strong>0°（cam_0）</strong></div>
+            <div class="mapping-discovered-list" id="mappingDiscoveredList">
+              <div class="mapping-discovered-empty">正在读取 MVS 相机列表…</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="mapping-form-col">
+          <div class="mapping-rows" id="mappingRows"></div>
+
+          <label class="mapping-offline-option">
+            <input type="checkbox" id="mappingAllowOffline">
+            <span>
+              <strong>允许离线预绑定（跳过在线设备检测）</strong>
+              <em>默认会通过 MVS 核验该序列号相机确实在线；若新相机尚未通电联网，可勾选此项仅做格式与防重校验并预先保存。</em>
+            </span>
+          </label>
+
+          <div class="mapping-feedback" id="mappingFeedback" hidden role="status" aria-live="polite"></div>
+
+          <footer class="mapping-modal-foot">
+            <span class="mapping-foot-note">绑定结果自动写入 <code>settings.json</code>，重启不丢失</span>
+            <div class="mapping-foot-actions">
+              <button type="button" class="mapping-btn-secondary" id="mappingCancelBtn">关闭</button>
+              <button type="button" class="mapping-btn-primary" id="mappingBindAllBtn">全部绑定 (4 路)</button>
+            </div>
+          </footer>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <template id="cameraCardTemplate">
+    <article class="camera-card">
+      <button class="camera-select-surface" type="button">
+        <span class="camera-status-dot"></span>
+        <span class="camera-copy">
+          <span class="camera-name-row">
+            <span class="camera-name"></span>
+            <span class="camera-angle-pill"></span>
+          </span>
+          <span class="camera-device"></span>
+        </span>
+        <span class="camera-thumb-wrap">
+          <canvas class="camera-thumb" width="104" height="64"></canvas>
+          <span class="thumb-placeholder">NO SIGNAL</span>
+        </span>
+      </button>
+      <div class="camera-card-foot">
+        <span class="camera-serial"></span>
+        <button class="camera-connect-button" type="button">连接</button>
+      </div>
+    </article>
+  </template>
+
+  <script src="app.js"></script>
+  <script src="pipe_inspection_ui.js"></script>
+  <script src="daily_stats_ui.js"></script>
+</body>
+</html>
