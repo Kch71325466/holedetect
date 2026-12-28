@@ -48,7 +48,15 @@ def worker(backend, portfile):
     logging.basicConfig(level=logging.INFO)
     import uvicorn
     from inference_service.app import app
-    srv = uvicorn.Server(uvicorn.Config(app, host=LOCAL, port=0, workers=1,
+
+    class WorkerServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            # Publish only after lifespan and listen(), avoiding Windows TCP retries during JIT.
+            if self.started:
+                portfile.write_text(str(sockets[0].getsockname()[1]), encoding='ascii')
+
+    srv = WorkerServer(uvicorn.Config(app, host=LOCAL, port=0, workers=1,
                          access_log=False, log_level='info', loop='asyncio', http='h11'))
 
     def watch_parent():
@@ -67,7 +75,6 @@ def worker(backend, portfile):
             sock.bind((LOCAL, 8766))
         except OSError:
             sock.bind((LOCAL, 0))
-        portfile.write_text(str(sock.getsockname()[1]), encoding='ascii')
         srv.run(sockets=[sock])
 
 
@@ -83,6 +90,7 @@ def query(port, path='/health'):
 
 
 def check_files(full=False):
+    started = time.monotonic()
     manifest = json.loads((ROOT / 'files.json').read_text('utf-8'))
     for name, sha in manifest.items():
         # Keep routine starts fast on machines with large models on HDDs.
@@ -100,7 +108,7 @@ def check_files(full=False):
     for t in cfg['templates']:
         if t.get('surface_image') and not (APP/'inspection_settings_images'/(t['id']+'.png')).is_file():
             raise RuntimeError('模板图片缺失，请恢复模板图片目录。')
-    print(f'[检查] 发布文件及设置可读，已找到 {len(cfg["templates"])} 个样管模板和 1 个内置调试模板。')
+    print(f'[检查] 发布文件及设置可读，已找到 {len(cfg["templates"])} 个样管模板和 1 个内置调试模板，耗时 {time.monotonic()-started:.1f} 秒。')
 
 
 def install(filename):
@@ -171,6 +179,7 @@ def worker_executable(backend):
 
 @contextmanager
 def inference(backend, executable):
+    started = time.monotonic()
     portfile = LOG / f'port-{os.getpid()}.txt'
     portfile.unlink(missing_ok=True)
     log = LOG / ('inference-'+backend+'.log')
@@ -191,9 +200,10 @@ def inference(backend, executable):
                 health = query(port)
             except (OSError, ValueError, http.client.HTTPException):
                 if time.monotonic()>=remaining_msg:
-                    print(f'[推理] 正在加载 {backend}，首次启动可能需要一些时间。')
+                    hint = '首次编译或缓存重建需要较长时间，请勿关闭窗口。' if backend == 'tensorrt' else ''
+                    print(f'[推理] 正在加载 {backend}，已等待 {time.monotonic()-started:.0f} 秒。{hint}')
                     remaining_msg += 15
-                time.sleep(.35)
+                time.sleep(.1)
                 continue
             info = health.get('backends',{}).get(backend,{})
             if not info.get('available'):
@@ -202,7 +212,7 @@ def inference(backend, executable):
             if not (surface.get('paint') and surface.get('detail')):
                 raise RuntimeError(f'表面模型加载不完整，详情见 {log}')
             dev = f'（{info["device"]}）' if info.get('device') else ''
-            print(f'[推理] {backend}{dev} 已就绪，孔洞、细节和白漆模型均加载成功。')
+            print(f'[推理] {backend}{dev} 已就绪，孔洞、细节和白漆模型均加载成功，耗时 {time.monotonic()-started:.1f} 秒。')
             yield port, proc
             return
         raise RuntimeError(f'{backend} 模型加载超时，详情见 {log}')

@@ -1,8 +1,9 @@
-﻿钢管视觉检测系统  |  Windows x64 离线版  |  2026-12-27 更新
+﻿钢管视觉检测系统  |  Windows x64 离线版  |  2026-12-28 更新
 
 现场注意事项
 
-• GPU 首次成功预热后，在 logs\trt_runtime_cache 创建孔洞和表面细节两份缓存。以后启动自动复用，缓存不会保存检测图片或判定结果。换机时请在目标机重新生成，勿复制其他机器的缓存。可在 logs\inference-tensorrt.log 查看 Saved TensorRT cache 或 TensorRT cache hit。
+• TensorRT 会并行加载孔洞和表面细节模型。首次运行或缓存不兼容时需要现场编译，请保持窗口打开，等控制台显示三个模型均加载成功后再使用。控制台分别显示文件检查和模型启动耗时。
+• 首次预热成功后，程序将两份缓存写入 logs\trt_runtime_cache。正常按 Ctrl+C 退出时会补存后续编译的内容。请保留本机缓存，换机时由目标机自行生成。缓存不含检测图片或判定结果。
 • 优先监听 DB3570994，自动识别四路 Line0。先让光电处于无料状态，再送管。换接口时先停料，确认空闲复位。状态栏和 capture.json 可核对触发相机。
 • 采集中持续读不到本路 Line0 达 1 秒，本根标为不完整，保留已收原图，需要重新采集。发现无触发时先检查接线、极性和相机在线情况。
 • 每路优先设置 1792 宽度，较宽的有效原图按原像素定位。弱对比、反色或管身与背景亮度接近时自动尝试背景差分与纹理定位。四面轮廓复核图不参与自动判定，也不能用作模板。
@@ -50,6 +51,8 @@
 
   .\一键部署启动.bat --no-browser
   启动服务但不自动打开浏览器。
+
+若每次启动都慢，请查看 logs\inference-tensorrt.log。RTX 2080 Ti 应选中两个 _sm75.engine。复用时应有两条 TensorRT cache hit，首次编译会有 TensorRT cold start。若反复出现 Rebuilding TensorRT cache 或 Cannot save TensorRT cache，请检查缓存目录的写入权限，以及显卡或驱动环境是否变化。可在退出后保留日志用于排查，下次启动会覆盖日志。
 
 如果出现错误，请查看 logs 下的 startup-error.log、inference-tensorrt.log 或 inference-cpu.log。若提示文件缺失或版本不同，请重新完整解压。程序没有携带历史采集、训练数据、测试目录或 Git 记录。各组件的许可文件随相应组件保留。
 

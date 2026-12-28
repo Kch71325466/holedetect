@@ -1,4 +1,24 @@
 {
+  "body_locator": "hybrid",
+  "projection_reference": {
+    "id": "station-1792-narrow-v1",
+    "raw_surface": true,
+    "reference_width": 1536,
+    "input_width": 1792,
+    "phases": [
+      1532.0,
+      1153.384993871915,
+      764.2708049872003,
+      367.82948833792415
+    ],
+    "perspective": 0.09231211483229265,
+    "diameters": [
+      442.2552,
+      436.7864,
+      468.1716,
+      460.795
+    ]
+  },
   "input_width": 1792,
   "output_width": 1536,
   "output_height": 10000,

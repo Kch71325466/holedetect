@@ -20,7 +20,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .backends import RtxRuntimeCache, select_tensorrt_engine
+from .backends import RtxRuntimeCache, get_trt_logger, select_tensorrt_engine
 from tube_unwrap.tile_detection import (
     TILE,
     WORKING_SIZE,
@@ -128,7 +128,7 @@ class DetectRtxRunner:
         self.runtime = self.engine = self.context = self.runtime_cache = None
         try:
             with self.current_device():
-                self.logger = trt.Logger(trt.Logger.WARNING)
+                self.logger = get_trt_logger(trt)
                 self.runtime = trt.Runtime(self.logger)
                 engine_bytes = path.read_bytes()
                 self.runtime_cache = RtxRuntimeCache(path, engine_bytes)
@@ -291,6 +291,8 @@ class DetectRtxRunner:
     def close(self):
         try:
             with self.current_device():
+                if self.runtime_cache is not None:
+                    self.runtime_cache.save_if_grown()
                 self.context = self.runtime_cache = self.engine = self.runtime = None
                 self.resources.close()
         finally:
@@ -579,6 +581,44 @@ def _working_box_to_display_anomaly(
     }
 
 
+def _rim_support(contrast, rim, sectors):
+    # One-sided glare and isolated paint strokes do not surround the centre.
+    return np.unique(sectors[contrast[rim] > 26]).size
+
+
+def _wall_inside_rim(patch, radius, rim):
+    low, core, high = np.percentile(patch[radius < 8], [10, 50, 90])
+    dark, wall, light = np.percentile(patch[radius > 13], [10, 50, 90])
+    if light - dark > 55 or high - low > 32 or abs(core - wall) > max(16, .2 * wall) or core < 35:
+        return False
+    return np.percentile(patch[rim], 91) >= core + 40
+
+
+def _resample_round_rim(canonical, row, col, rim, sectors, radius):
+    """Recheck a near miss on the other eight phases of the 3-by-3 sampling grid."""
+    # Only resample the candidate plus the four-cell halo used by the 9x9 blur.
+    pad = rim.shape[0] // 2
+    size = rim.shape[0] + 8
+    top = (row - 4) * 3
+    if top < 1 or top + size * 3 >= canonical.shape[0]:
+        return None
+    left = (col - pad - 4) * 3
+    # Keep the original diagonal probes first, then vary each axis independently.
+    for dx, dy in ((1, 1), (-1, -1), (-1, 0), (1, 0), (0, 1), (0, -1), (1, -1), (-1, 1)):
+        start = top + dy
+        xs = (left + dx + np.arange(size * 3)) % canonical.shape[1]
+        native = canonical[start:start + size * 3, xs]
+        small = cv2.resize(native, (size, size), interpolation=cv2.INTER_AREA)
+        contrast = cv2.subtract(small, cv2.blur(small, (9, 9)))[4:-4, 4:-4]
+        if _rim_support(contrast, rim, sectors) < 10:
+            continue
+        edges = np.clip((contrast.astype(np.float32) - 8) / 28, 0, 1)
+        score = float(cv2.matchTemplate(edges, rim.astype(np.float32), cv2.TM_CCOEFF_NORMED)[0, 0])
+        if score >= .37 and _wall_inside_rim(small[4:-4, 4:-4], radius, rim):
+            return score, dx, dy
+    return None
+
+
 def _closed_rims(canonical: np.ndarray) -> list[TileBox]:
     """Find bright cut rims missed by the detail network on the calibrated grid.
 
@@ -592,34 +632,39 @@ def _closed_rims(canonical: np.ndarray) -> list[TileBox]:
     contrast = cv2.subtract(small, cv2.blur(small, (9, 9)))
     edges = np.clip((contrast.astype(np.float32) - 8) / 28, 0, 1)
     boxes = []
-    for half_slot in (0, 10):
+    # A one-cell radius difference on this grid is three native pixels.
+    # Probe both round sizes before the existing overlap suppression so a
+    # small change of lighting cannot invalidate an otherwise closed rim.
+    for half_slot, rim_radius in ((0, 11), (0, 10), (10, 11)):
         x = np.arange(-pad, pad + 1)
         y = np.arange(-pad - half_slot, pad + half_slot + 1)[:, None]
         radius = np.hypot(x, np.maximum(abs(y) - half_slot, 0))
-        rim = abs(radius - 11) <= 1.8
+        rim = abs(radius - rim_radius) <= 1.8
         sectors = np.floor(np.arctan2(y, x)[rim] * (8 / np.pi)).astype(int) % 16
         scores = cv2.matchTemplate(edges, rim.astype(np.float32), cv2.TM_CCOEFF_NORMED)
         peaks = scores == cv2.dilate(scores, np.ones((13, 13), np.uint8))
-        for i, j in zip(*np.where(peaks & (scores >= .37))):
+        # A one-pixel phase change can shift a thin bright rim between cells.
+        # Only near misses on round rims qualify for a native-pixel recheck.
+        probe = .37 if half_slot else .35
+        for i, j in zip(*np.where(peaks & (scores >= probe))):
             if j >= PAINT_WIDTH:
                 continue
-            # A single paint stroke or glare streak illuminates only one side.
-            hits = contrast[i:i + len(y), j:j + len(x)][rim] > 26
-            if np.unique(sectors[hits]).size < (13 if half_slot else 10):
-                continue
+            support = _rim_support(contrast[i:i + len(y), j:j + len(x)], rim, sectors)
             patch = small[i:i + len(y), j:j + len(x)]
-            low, core, high = np.percentile(patch[radius < 8], [10, 50, 90])
-            # Reject a partial match on a bright stripe continuing outside the rim.
-            dark, wall, light = np.percentile(patch[radius > 13], [10, 50, 90])
-            if light - dark > 55 or high - low > 32 or abs(core - wall) > max(16, .2 * wall) or core < 35:
-                continue
-            if np.percentile(patch[rim], 91) < core + 40:
-                continue
-            cx = int(j) * 3 + 1
-            cy = (int(i) + pad + half_slot) * 3 + 1
+            score, dx, dy = float(scores[i, j]), 0, 0
+            if not (scores[i, j] >= .37 and support >= (13 if half_slot else 10)
+                    and _wall_inside_rim(patch, radius, rim)):
+                if half_slot or support < 9:
+                    continue
+                refined = _resample_round_rim(canonical, int(i), int(j), rim, sectors, radius)
+                if refined is None:
+                    continue
+                score, dx, dy = refined
+            cx = (int(j) * 3 + 1 + dx) % WORK_WIDTH
+            cy = (int(i) + pad + half_slot) * 3 + 1 + dy
             ry = 39 + half_slot * 3
             boxes.append(TileBox(cx - 39, cy - ry, cx + 39, cy + ry,
-                                 float(scores[i, j]), (0, 0), False))
+                                 score, (0, 0), False))
     return boxes
 
 

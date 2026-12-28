@@ -698,7 +698,7 @@ def _texture_activity_map(image: np.ndarray, *, row_step: int = 4) -> np.ndarray
 
 
 def locate_body_from_texture(
-    image: np.ndarray, calibration: CameraCalibration,
+    image: np.ndarray, calibration: CameraCalibration, *, texture_only: bool = False,
 ) -> tuple[BodyGeometry, CameraCalibration]:
     """Locate a low-contrast / same-brightness-as-background tube via moving surface texture."""
     if image.ndim != 2 or image.dtype != np.uint8:
@@ -757,14 +757,14 @@ def locate_body_from_texture(
     act_full = cv2.resize(act_u8, (w, h), interpolation=cv2.INTER_LINEAR) if row_step > 1 else act_u8
     rows = np.arange(yt + sy + 30, yb - sy - 30)
 
-    # Prefer sharp raw intensity edges when they agree with the textured footprint;
-    # fall back to the texture activity edge on sides where the tube matches background brightness.
+    # On a retry for unstable sides, use independent texture evidence. Repeating
+    # the same gradient search can lock back onto a weld or a specular stripe.
     sides: list[np.ndarray] = []
     raw_tol = max(20.0, 0.08 * est_width)
     tex_tol = max(24.0, 0.10 * est_width)
     for x_est, side_sign in ((xl, 1), (xr, -1)):
         fitted: np.ndarray | None = None
-        for edge_gain in (1.0, 2.0):
+        for edge_gain in (() if texture_only else (1.0, 2.0)):
             try:
                 candidate = _side_boundary(image, rows, x_est, span, side_sign, edge_gain=edge_gain)
             except ValueError:

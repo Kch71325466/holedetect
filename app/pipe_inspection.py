@@ -32,28 +32,27 @@ DEFAULT_URL = "http://127.0.0.1:8766"
 BACKEND_TIMEOUTS = {"cpu": 180, "gpu": 30, "tensorrt": 30}
 BACKENDS = frozenset(BACKEND_TIMEOUTS)
 DEBUG_TEMPLATE_ID = "builtin-debug"
-HISTORY_STATUSES = frozenset({"pass", "fail", "mismatch", "review", "error"})
+HISTORY_STATUSES = frozenset({"pass", "fail"})
+_DIAGNOSTIC_KINDS = frozenset({"mismatch", "review", "error"})
 CLASSIFIED_STORAGE_MODES = frozenset({"status", "status_defect"})
 VERDICT_CATEGORY_DIRS = (
     ("pass", "通过"),
     ("fail", "不通过"),
-    ("mismatch", "模板未匹配"),
-    ("review", "待复核"),
-    ("error", "检测失败"),
 )
 _STATUS_TO_CATEGORY_DIR = dict(VERDICT_CATEGORY_DIRS)
-_CATEGORY_DIR_NAMES = frozenset(_STATUS_TO_CATEGORY_DIR.values())
+# Read old category trees in place. New archives use the two verdict directories.
+_CATEGORY_DIR_NAMES = frozenset(_STATUS_TO_CATEGORY_DIR.values()) | {"模板未匹配", "待复核", "检测失败"}
 _DEFECT_LABELS = (
     ("missing", "漏孔"),
     ("extra", "多孔"),
     ("shifted", "孔位偏移"),
     ("size", "面积异常"),
     ("shape", "形状异常"),
-    ("slug_retained", "孔片未脱落"),
+    ("slug_retained", "孔皮未脱落"),
     ("white_paint", "白漆字"),
     ("cut_mark", "切割痕迹"),
 )
-_DEFECT_SUBDIR_NAMES = frozenset(label for _, label in _DEFECT_LABELS) | frozenset({"多项异常", "其他异常"})
+_DEFECT_SUBDIR_NAMES = frozenset(label for _, label in _DEFECT_LABELS) | frozenset({"多项异常", "其他异常", "孔片未脱落"})
 _SURFACE_DEFECT_KEYS = frozenset({"slug_retained", "white_paint", "cut_mark"})
 _DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WIN_RESERVED_NAMES = frozenset(
@@ -92,7 +91,7 @@ def _infer_reason_code(status: str, reason: str) -> str:
             return "wrong_template"
         return "template_mismatch"
     if status == "fail":
-        has_surface = any(tok in text for tok in ("孔片未脱落", "白漆字", "切割痕迹"))
+        has_surface = any(tok in text for tok in ("孔片未脱落", "孔皮未脱落", "白漆字", "切割痕迹"))
         has_hole = "孔洞异常" in text
         if has_surface and has_hole:
             return "hole_and_surface_defect"
@@ -142,9 +141,26 @@ def _infer_reason_code(status: str, reason: str) -> str:
     return ""
 
 
+def _diagnostic_status(result: dict) -> str:
+    status = str(result.get("status") or "error")
+    if status == "fail" and result.get("failure_kind") in _DIAGNOSTIC_KINDS:
+        return result["failure_kind"]
+    return status
+
+
+def _finalize_verdict(result: dict) -> None:
+    """Only an explicit positive verdict may release a pipe. Keep diagnostics separate."""
+    status = _diagnostic_status(result)
+    result["status"] = "pass" if status == "pass" else "fail"
+    if status not in HISTORY_STATUSES:
+        result["failure_kind"] = status if status in _DIAGNOSTIC_KINDS else "error"
+    else:
+        result.pop("failure_kind", None)
+
+
 def build_verdict_guidance(result: dict) -> str:
     """Return a concise operator remediation step for any non-pass verdict."""
-    status = str(result.get("status") or "")
+    status = _diagnostic_status(result)
     if status not in ("fail", "mismatch", "review", "error"):
         return ""
     reason = str(result.get("reason") or "")
@@ -176,7 +192,7 @@ def build_verdict_guidance(result: dict) -> str:
             if has_surface_defect and not has_hole_defect:
                 if has_slug and not (has_paint or has_cut):
                     advice = (
-                        f"隔离该根钢管并核验未脱落孔位（{summary}），手工敲除残留孔片后可复检放行；"
+                        f"隔离该根钢管并核验未脱落孔位（{summary}），手工敲除残留孔皮后可复检放行；"
                         "若连续出现请排查激光切割功率、焦距或辅助气压。"
                     )
                 elif has_paint and not (has_slug or has_cut):
@@ -190,7 +206,7 @@ def build_verdict_guidance(result: dict) -> str:
                     )
                 else:
                     advice = (
-                        f"隔离该根钢管并核验表面异常区域（{summary}），排查残留孔片、白漆标识与激光切痕，"
+                        f"隔离该根钢管并核验表面异常区域（{summary}），排查残留孔皮、白漆标识与激光切痕，"
                         "确认后按返工或不合格品流程处理。"
                     )
             elif has_surface_defect and has_hole_defect:
@@ -220,6 +236,8 @@ def build_verdict_guidance(result: dict) -> str:
         return advice
 
     if status == "mismatch":
+        if any(isinstance(f, dict) and f.get("kind") == "slug_retained" for f in result.get("findings") or ()):
+            return "检出孔皮未脱落，且孔位与模板不匹配。请隔离该管，核验伤损和管型，另选合格样管。"
         if code == "wrong_template" and matched_name:
             return (
                 f"拦停该根钢管并核对是否混料；当前孔位与模板「{matched_name}」完全吻合。"
@@ -263,17 +281,18 @@ def build_verdict_guidance(result: dict) -> str:
 def _normalize_archived_result(data: dict) -> dict:
     """Normalize legacy inspection.json payloads on read without mutating disk files."""
     normalized = dict(data)
-    status = str(normalized.get("status") or "error")
+    status = _diagnostic_status(normalized)
     reason = str(normalized.get("reason") or "")
     has_code = bool(normalized.get("reason_code"))
     if status == "review" and not has_code and _is_legacy_mismatch_reason(reason):
         status = "mismatch"
         normalized["status"] = status
         normalized["reason_code"] = "template_mismatch"
-    elif not has_code and status in HISTORY_STATUSES:
+    elif not has_code and (status in HISTORY_STATUSES or status in _DIAGNOSTIC_KINDS):
         normalized["reason_code"] = _infer_reason_code(status, reason)
     if status in ("fail", "mismatch", "review", "error") and not normalized.get("action"):
         normalized["action"] = build_verdict_guidance(normalized)
+    _finalize_verdict(normalized)
     return normalized
 
 
@@ -727,7 +746,7 @@ def category_subparts_for_result(result: dict, storage_cfg: dict, *, folder: Pat
         tpl_name = str(normalized.get("template_name") or "").strip()
         parts.append(_sanitize_folder_segment(tpl_name, fallback="未命名模板"))
 
-    status_dir = _STATUS_TO_CATEGORY_DIR.get(status, _STATUS_TO_CATEGORY_DIR["error"])
+    status_dir = _STATUS_TO_CATEGORY_DIR[status]
     parts.append(status_dir)
 
     if cfg["mode"] == "status_defect" and status == "fail":
@@ -861,6 +880,7 @@ def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_
         "folder_name": folder_name,
         "pipe_id": pipe_id,
         "status": status,
+        "failure_kind": data.get("failure_kind"),
         "reason_code": str(data.get("reason_code") or ""),
         "template_id": str(data.get("template_id") or ""),
         "template_name": str(data.get("template_name") or ""),
@@ -1264,8 +1284,10 @@ class PipeInspection:
             self._recording = True
         try:
             detection = self._segment(png, info, backend)
-            if not detection["holes"]:
-                raise RuntimeError("样管未分割出孔洞，无法建立对齐模板")
+            if any(a["kind"] == "slug_retained" for a in detection.get("anomalies") or ()):
+                raise RuntimeError("样管检出孔皮未脱落，请核验后改用合格样管录入模板")
+            if len(detection["holes"]) < 3:
+                raise RuntimeError("对齐模板至少需要 3 个孔洞，请核对样管与分割结果")
             template_id = uuid.uuid4().hex
             template = dict(detection, id=template_id, name=name.strip(), pipe_id=info["pipe_id"], surface_image=True)
             image_path = self._template_image_path(template_id)
@@ -1370,6 +1392,7 @@ class PipeInspection:
                     image=image, after_encode=after_encode,
                 )
                 return True
+            _finalize_verdict(result)
             action = build_verdict_guidance(result)
             if action:
                 result["action"] = action
@@ -1486,7 +1509,7 @@ class PipeInspection:
                     template, detection, limits,
                     surface_pngs=surface_pngs, surface_context=surface_context,
                 ))
-            if not debug and result.get("status") in ("mismatch", "fail"):
+            if not debug and _diagnostic_status(result) in ("mismatch", "fail"):
                 with self._condition:
                     other_templates = [
                         item for tid, item in self._templates.items() if tid not in (template["id"], DEBUG_TEMPLATE_ID)
@@ -1495,7 +1518,7 @@ class PipeInspection:
                 if matched is not None:
                     result["matched_template_id"] = matched["id"]
                     result["matched_template_name"] = matched["name"]
-                    if result["status"] == "mismatch":
+                    if _diagnostic_status(result) == "mismatch":
                         result["reason_code"] = "wrong_template"
                         result["reason"] = (
                             f'与当前模板「{template["name"]}」不匹配，'
@@ -1506,7 +1529,7 @@ class PipeInspection:
                         has_extra = any(f.get("kind") == "extra" for f in findings)
                         if has_extra:
                             defect_count = sum(f.get("kind") != "ok" for f in findings)
-                            result["status"] = "mismatch"
+                            result["failure_kind"] = "mismatch"
                             result["reason_code"] = "wrong_template"
                             result["reason"] = (
                                 f'按当前模板「{template["name"]}」存在 {defect_count} 处异常，'
@@ -1514,6 +1537,9 @@ class PipeInspection:
                             )
             result["inference_ms"] = detection.get("elapsed_ms")
             result["hole_count"] = len(detection["holes"])
+            if "hole_min_confidence" in detection:
+                result["hole_min_confidence"] = detection["hole_min_confidence"]
+                result["filtered_hole_count"] = detection.get("filtered_hole_count", 0)
         except Exception as exc:
             err_reason = str(exc)
             result.update(
@@ -1528,6 +1554,7 @@ class PipeInspection:
                     prep_future.exception()
                 except Exception:
                     pass
+        _finalize_verdict(result)
         action = build_verdict_guidance(result)
         if action:
             result["action"] = action
@@ -1623,7 +1650,7 @@ class PipeInspection:
 
         entries = self._collect_all_history(root)
 
-        counts = {"pass": 0, "fail": 0, "mismatch": 0, "review": 0, "error": 0}
+        counts = {"pass": 0, "fail": 0}
         for item in entries:
             st = item["status"]
             if st in counts:
@@ -1631,7 +1658,7 @@ class PipeInspection:
 
         latest_mismatch_folders: list[str] = []
         for item in entries:
-            if item["status"] == "mismatch":
+            if item.get("failure_kind") == "mismatch":
                 latest_mismatch_folders.append(item["folder_name"])
             else:
                 break
@@ -1890,18 +1917,12 @@ class PipeInspection:
             day_total = len(day_list)
             day_pass = sum(1 for it in day_list if it["status"] == "pass")
             day_fail = sum(1 for it in day_list if it["status"] == "fail")
-            day_mismatch = sum(1 for it in day_list if it["status"] == "mismatch")
-            day_review = sum(1 for it in day_list if it["status"] == "review")
-            day_error = sum(1 for it in day_list if it["status"] == "error")
             day_yield = _round_pct(day_pass, day_total)
             available_dates.append({
                 "date": d,
                 "total": day_total,
                 "pass": day_pass,
                 "fail": day_fail,
-                "mismatch": day_mismatch,
-                "review": day_review,
-                "error": day_error,
                 "non_pass": day_total - day_pass,
                 "yield_rate": day_yield,
             })
@@ -1909,7 +1930,7 @@ class PipeInspection:
         day_entries_desc = by_date.get(target_date, [])
         day_entries_asc = list(reversed(day_entries_desc))
 
-        counts = {"pass": 0, "fail": 0, "mismatch": 0, "review": 0, "error": 0}
+        counts = {"pass": 0, "fail": 0}
         hourly_buckets = [
             {
                 "hour": h,
@@ -1917,9 +1938,6 @@ class PipeInspection:
                 "total": 0,
                 "pass": 0,
                 "fail": 0,
-                "mismatch": 0,
-                "review": 0,
-                "error": 0,
                 "non_pass": 0,
                 "yield_rate": None,
             }
@@ -1943,8 +1961,12 @@ class PipeInspection:
         current_streak_status = ""
         current_streak_count = 0
 
+        diagnostic_counts = {k: 0 for k in _DIAGNOSTIC_KINDS}
         for item in day_entries_asc:
             st = item["status"]
+            kind = item.get("failure_kind")
+            if kind in diagnostic_counts:
+                diagnostic_counts[kind] += 1
             if st in counts:
                 counts[st] += 1
             if st == "pass":
@@ -2005,14 +2027,14 @@ class PipeInspection:
                     "total": 0,
                     "pass": 0,
                     "fail": 0,
-                    "mismatch": 0,
-                    "review": 0,
-                    "error": 0,
+                    "_diagnostics": {},
                     "_insp_ms": [],
                     "_defects": {},
                 }
                 template_buckets[tpl_key] = tb
             tb["total"] += 1
+            if kind in diagnostic_counts:
+                tb["_diagnostics"][kind] = tb["_diagnostics"].get(kind, 0) + 1
             if st in tb:
                 tb[st] += 1
             if isinstance(item.get("inspection_ms"), (int, float)) and math.isfinite(item["inspection_ms"]):
@@ -2025,7 +2047,7 @@ class PipeInspection:
         total = len(day_entries_desc)
         non_pass = total - counts["pass"]
         yield_rate = _round_pct(counts["pass"], total)
-        decided_total = counts["pass"] + counts["fail"] + counts["mismatch"]
+        decided_total = total
         decided_yield_rate = _round_pct(counts["pass"], decided_total)
 
         active_hours = 0
@@ -2093,10 +2115,10 @@ class PipeInspection:
                 })
         for status_key, label in (
             ("mismatch", "模板不匹配"),
-            ("review", "待人工复核"),
+            ("review", "无法可靠判定"),
             ("error", "采集/推理失败"),
         ):
-            sc = counts[status_key]
+            sc = diagnostic_counts[status_key]
             if sc > 0:
                 issue_items.append({
                     "key": status_key,
@@ -2117,12 +2139,10 @@ class PipeInspection:
             if tb["_defects"]:
                 top_key, top_cnt = max(tb["_defects"].items(), key=lambda kv: kv[1])
                 top_defect_label = f"{defect_label_map.get(top_key, top_key)} ({top_cnt})"
-            elif tb["mismatch"]:
-                top_defect_label = f"模板不匹配 ({tb['mismatch']})"
-            elif tb["review"]:
-                top_defect_label = f"待复核 ({tb['review']})"
-            elif tb["error"]:
-                top_defect_label = f"检测失败 ({tb['error']})"
+            elif tb["_diagnostics"]:
+                key, count = max(tb["_diagnostics"].items(), key=lambda pair: pair[1])
+                label = {"mismatch": "模板不匹配", "review": "无法可靠判定", "error": "采集/推理失败"}[key]
+                top_defect_label = f"{label} ({count})"
             templates_summary.append({
                 "template_id": tb["template_id"],
                 "template_name": tb["template_name"],
@@ -2130,9 +2150,6 @@ class PipeInspection:
                 "total": t_total,
                 "pass": tb["pass"],
                 "fail": tb["fail"],
-                "mismatch": tb["mismatch"],
-                "review": tb["review"],
-                "error": tb["error"],
                 "non_pass": t_total - tb["pass"],
                 "yield_rate": t_yield,
                 "avg_inspection_ms": t_avg_ms,
@@ -2188,9 +2205,6 @@ class PipeInspection:
         status_names = {
             "pass": "通过",
             "fail": "不通过",
-            "mismatch": "模板不匹配",
-            "review": "待复核",
-            "error": "检测失败",
         }
         defect_label_map = dict(_DEFECT_LABELS)
         buf = io.StringIO()

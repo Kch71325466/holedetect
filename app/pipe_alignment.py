@@ -30,7 +30,7 @@ _MAX_HOLES = 32
 _MAX_ANOMALIES = 64
 _SURFACE_DEFECT_KINDS = ('slug_retained', 'white_paint', 'cut_mark')
 _SURFACE_DEFECT_LABELS = {
-    'slug_retained': '孔片未脱落',
+    'slug_retained': '孔皮未脱落',
     'white_paint': '白漆字',
     'cut_mark': '切割痕迹',
 }
@@ -362,6 +362,30 @@ def _fit(template, sample, position, reliable):
     return best, None
 
 
+def _balanced_rotation(template, sample, pose, position, reliable):
+    """Refine one unique rigid pose without allowing a lone shifted hole to steer it.
+
+    A fit based on five of six centres can jump when the sixth just crosses the
+    matching window. In a complete, unambiguous pattern, trim both extremes
+    before estimating a small common angular correction. Final defect matching
+    still uses the original position, shape and size tolerances.
+    """
+    count = len(template.holes)
+    if (count < 6 or count != len(sample.holes) or not reliable.all()
+            or pose.inliers < count - 1 or any(h.score < _MIN_ANCHOR_SCORE for h in template.holes)):
+        return 0.0
+    errors = _deltas(template, sample, pose.flipped) - pose.shift
+    errors[..., 0] = _wrap_delta(errors[..., 0])
+    # Only collect neighbours here. Never use this wider window for acceptance.
+    nearby = (np.abs(errors) <= min(2 * position, .02) + _EPS).all(axis=2)
+    if not (np.all(nearby.sum(axis=1) == 1) and np.all(nearby.sum(axis=0) == 1)):
+        return 0.0
+    residual = np.sort(errors[nearby][:, 0])
+    # At most one pixel on the finer grid and one fifth of the position limit.
+    bound = min(1.0 / max(template.grid[0], sample.grid[0]), position / 5)
+    return float(np.clip(residual[1:-1].mean(), -bound, bound))
+
+
 def _local_contours(hole, pipe):
     contours = tuple((contour - hole.center) / pipe.grid for contour in hole.contours)
     for polygon in contours:
@@ -413,7 +437,8 @@ def _finding(kind, center, contours, width):
 
 def _result(status, reason, alignment=None, findings=(), *, reason_code=None):
     return dict(
-        status=status,
+        status="pass" if status == "pass" else "fail",
+        **({"failure_kind": status} if status in ("review", "mismatch", "error") else {}),
         reason_code=reason_code,
         reason=reason,
         alignment=alignment,
@@ -739,6 +764,7 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
                                surface_context=surface_context)
                  if (surface_context is not None or surface_pngs is not None) else None)
     surface = None
+    rotation_adjustment = 0.0
     if corrected is None:
         pose, failure = _fit(template_pipe, sample_pipe, position, reliable)
         if pose is None:
@@ -749,6 +775,13 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
             return _result(fail_status, fail_reason,
                            findings=raw_findings,
                            reason_code=fail_code)
+        # The optional refinement cannot rescue an independently out-of-bounds rotation.
+        if abs(_wrap_delta(pose.shift[0])) <= limits['max_rotation_deg'] / 360 + _EPS:
+            rotation_adjustment = _balanced_rotation(template_pipe, sample_pipe, pose, position, reliable)
+        if rotation_adjustment:
+            shift = pose.shift.copy()
+            shift[0] = _wrap_delta(shift[0] + rotation_adjustment)
+            pose = _Pose(pose.flipped, shift, pose.inliers, pose.scaled_rms, pose.rms)
         projected = template_pipe.centers * pose.sign + pose.shift + [0, int(pose.flipped)]
     else:
         pose, projected, surface = corrected
@@ -758,12 +791,14 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
     rotation, axial = float(_wrap_delta(shift[0]) * 360), float(shift[1] * 100)
     alignment = dict(flipped=pose.flipped, rotation_deg=rotation, axial_pct=axial,
                      inliers=pose.inliers, rms_position_pct=pose.rms * 100)
-    if corrected is not None:
+    if corrected is not None or rotation_adjustment:
         matches, _ = _mutual_pairs(errors[None, :, reliable], position + _EPS)
         matched_errors = errors[:, reliable][matches[0]]
         alignment['inliers'] = len(matched_errors)
         if surface is not None:
             alignment['surface_anchors'] = len(surface.matches)
+        elif rotation_adjustment:
+            alignment['rotation_adjustment_px'] = float(rotation_adjustment * sample_pipe.grid[0])
         else:
             alignment['scan_twist_corrected'] = True
         if len(matched_errors):

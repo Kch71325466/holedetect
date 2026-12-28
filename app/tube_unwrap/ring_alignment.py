@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Sequence
 
 import cv2
@@ -33,6 +33,101 @@ class RingAlignment:
     direction: int
     ring_score: float
     pair_correlations: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
+class ProjectionReference:
+    """Camera calibration for a round pipe family, independent of the hole pattern."""
+    id: str
+    reference_width: int
+    input_width: int
+    phases: tuple[float, float, float, float]
+    perspective: float
+    diameters: tuple[float, float, float, float]
+    raw_surface: bool = False
+
+    def __post_init__(self):
+        object.__setattr__(self, "diameters", tuple(self.diameters))
+        object.__setattr__(self, "phases", tuple(self.phases))
+        if (not self.id or not isinstance(self.raw_surface, bool)
+                or self.reference_width < 64 or self.input_width < 64
+                or not 0 < self.perspective <= .25 or len(self.phases) != 4 or len(self.diameters) != 4
+                or not all(0 <= p < self.reference_width for p in self.phases)
+                or not all(32 <= d < self.input_width for d in self.diameters)):
+            raise ValueError("Invalid pipe projection reference")
+
+    def matches_grid(self, ref_width: int, sensor_widths: Sequence[int]) -> bool:
+        return ref_width == self.reference_width and tuple(sensor_widths) == (self.input_width,) * 4
+
+    def same_order(self, phases: Sequence[float]) -> bool:
+        """The sign of every adjacent step must agree, including the wrap to camera 0."""
+        width = self.reference_width
+
+        def steps(values):
+            return (np.roll(values, -1) - values + width / 2) % width - width / 2
+
+        return bool(np.all(steps(self.phases) * steps(phases) > 0))
+
+    def unstable_sides(self, body: BodyGeometry, index: int) -> bool:
+        """Detect a flank jumping onto an interior stripe while the tube moves."""
+        section = slice(round(body.top) + 105, round(body.bottom) - 105)
+        if section.stop - section.start < 256:
+            return False
+        widths = body.right[section] - body.left[section]
+        median = float(np.median(widths))
+        # Do not try to resize another pipe family to the reference diameter.
+        if not .85 <= median / self.diameters[index] <= 1.15:
+            return False
+        deviation = np.abs(widths / median - 1)
+        return bool(np.mean(deviation > .025) > .07 or np.mean(deviation > .06) > .01)
+
+    def apply(self, ring: RingAlignment, bodies: Sequence[BodyGeometry], ref_width: int,
+              sensor_widths: Sequence[int]) -> tuple[tuple[BodyGeometry, ...], RingAlignment, list[float]] | None:
+        """Use a fixed optical grid only when independent per-capture evidence agrees.
+
+        Keep tracking the moving pipe axis. Width noise from a weak flank or a
+        change between mask and gradient localization must not modulate its radius.
+        """
+        if (not self.matches_grid(ref_width, sensor_widths)
+                or len(bodies) != 4 or not ring.ring_score >= _MIN_RING_SCORE
+                or not all(c >= _MIN_PAIR_CORRELATION for c in ring.pair_correlations)
+                or not abs(ring.perspective - self.perspective) <= _RECIPE_MAX_PERSPECTIVE_DIFF):
+            return None
+        # Compare each physical view, including the wrap from camera 3 to 0.
+        delta = (np.asarray(ring.phases) - self.phases + ref_width/2) % ref_width - ref_width/2
+        steps = (np.roll(self.phases, -1) - self.phases + ref_width/2) % ref_width - ref_width/2
+        if (not np.all((steps * ring.direction > ref_width * .2) & (steps * ring.direction < ref_width * .3))
+                or not np.all(np.abs(delta) <= _RECIPE_MAX_DELTA_DIFF_PX)):
+            return None
+        sections = []
+        measured = []
+        for body, diameter in zip(bodies, self.diameters, strict=True):
+            lo, hi = round(body.top) + 105, round(body.bottom) - 105
+            if lo < 0 or hi > len(body.left) or hi - lo < 256:
+                return None
+            section = slice(lo, hi)
+            widths = body.right[section] - body.left[section]
+            median = float(np.median(widths))
+            if (not abs(median/diameter - 1) <= .025
+                    or np.mean(np.abs(widths/diameter - 1) <= .06) < .93):
+                return None
+            measured.append(round(median, 2))
+            sections.append(section)
+
+        corrected = []
+        for body, diameter, section in zip(bodies, self.diameters, sections, strict=True):
+            centers = (body.left[section] + body.right[section]) * .5
+            # Smooth only the silhouette centre over about 1% of the scan.
+            # No hole centres, template positions or previous verdicts enter this fit.
+            sigma = max(2, 2 * round(len(centers) * .005))
+            trend = cv2.GaussianBlur(centers.astype(np.float32)[:, None], (1, 5*sigma + 1), sigma).ravel()
+            axis = np.interp(np.arange(len(body.left)), np.arange(section.start, section.stop), trend).astype(np.float32)
+            radius = np.full_like(axis, diameter / 2)
+            if not (axis.min() >= diameter / 2 and axis.max() + diameter / 2 < self.input_width):
+                return None
+            axis.flags.writeable = radius.flags.writeable = False
+            corrected.append(replace(body, projection_profile=(axis, radius)))
+        return tuple(corrected), replace(ring, phases=self.phases, perspective=self.perspective), measured
 
 
 def _ring_dp_max(curves: Sequence[np.ndarray], d_min: int, target_sum: int) -> tuple[float, list[int]]:

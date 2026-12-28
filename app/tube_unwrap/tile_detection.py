@@ -51,7 +51,7 @@ def _intersection(a: TileBox, b: TileBox, period: int) -> float:
 
 
 def merge_holes(boxes: Sequence[TileBox], period: int, *, nms_iou: float = .45,
-                covered_fraction: float = .70) -> list[TileBox]:
+                covered_fraction: float = .70, protection_score: float | None = None) -> list[TileBox]:
     """Prefer complete views; never reject a lone detection just for being at a tile edge."""
     if period < 2 or not 0 < nms_iou < 1 or not 0 < covered_fraction <= 1:
         raise ValueError('Invalid ring or merge thresholds')
@@ -70,7 +70,9 @@ def merge_holes(boxes: Sequence[TileBox], period: int, *, nms_iou: float = .45,
 
     full = nms(b for b in boxes if not b.at_edge)
     edges = nms(b for b in boxes if b.at_edge and not any(
-        b.tile != k.tile and redundant(b,k,containment=True) for k in full))
+        b.tile != k.tile and redundant(b, k, containment=True)
+        and not (protection_score is not None and k.score < protection_score <= b.score)
+        for k in full))
     return full + edges
 
 

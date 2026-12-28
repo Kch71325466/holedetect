@@ -16,12 +16,12 @@ import cv2
 import numpy as np
 
 from .geometry import (
-    CameraCalibration, _row_profiles, locate_body_from_background, locate_body_from_texture,
+    BodyGeometry, CameraCalibration, _row_profiles, locate_body_from_background, locate_body_from_texture,
     locate_body_with_fallback, project_contour, source_coordinates,
 )
 from .hole_blending import blend_holes
 from .holes import Hole, HoleSettings, find_hole_groups, find_holes
-from .ring_alignment import AUTO_RING_CALIBRATION_ID, estimate_ring_alignment
+from .ring_alignment import AUTO_RING_CALIBRATION_ID, ProjectionReference, estimate_ring_alignment
 
 
 class UnwrapStatus(str, Enum):
@@ -51,6 +51,7 @@ class Recipe:
     reference_size: tuple[int, int] | None = None  # Calibrated width/height, not an intermediate image.
     nominal_phase_calibration: PhaseCalibration | None = None
     input_widths: tuple[int, ...] | None = None  # Per-view sensor ROI in native pixels.
+    projection_reference: ProjectionReference | None = None
 
     @property
     def reference_grid(self) -> tuple[int, int]:
@@ -73,6 +74,7 @@ class Recipe:
     @classmethod
     def _from_data(cls, data: dict) -> Recipe:
         calibration = data.get("nominal_phase_calibration")
+        reference = data.get("projection_reference")
         return cls(
             cameras=tuple(CameraCalibration(**camera) for camera in data["cameras"]),
             input_shape=tuple(data["input_shape"]),
@@ -86,6 +88,7 @@ class Recipe:
             input_height_range=(tuple(data["input_height_range"])
                                 if "input_height_range" in data else None),
             nominal_phase_calibration=PhaseCalibration(**calibration) if calibration is not None else None,
+            projection_reference=ProjectionReference(**reference) if reference is not None else None,
         )
 
 
@@ -100,6 +103,7 @@ class UnwrapResult:
     elapsed_ms: float = 0.0
     camera_bounds: tuple[tuple[float, float, float, float], ...] = ()
     phase_calibration_id: str | None = None
+    projection_info: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -231,6 +235,7 @@ class TubeUnwrapper:
         *,
         localization_executor: ThreadPoolExecutor | None = None,
         localization_frames: Sequence[np.ndarray] | None = None,
+        body_profiles: Sequence[tuple[BodyGeometry, CameraCalibration]] | None = None,
     ) -> UnwrapResult:
         """Accept four uint8 Mono8 or BGR arrays. OK reports processing, not part acceptance."""
         started = perf_counter()
@@ -243,10 +248,10 @@ class TubeUnwrapper:
         gray = []
         nominal_height, width = self.recipe.input_shape
         min_height, max_height = self.recipe.input_height_range or (nominal_height, nominal_height)
-        widths = self.recipe.input_widths or (width,) * 4
+        sensor_widths = self.recipe.input_widths or (width,) * 4
         for index, frame in enumerate(frames, 1):
             if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8
-                    or frame.ndim not in (2, 3) or frame.shape[1] != widths[index - 1]
+                    or frame.ndim not in (2, 3) or frame.shape[1] != sensor_widths[index - 1]
                     or not min_height <= frame.shape[0] <= max_height
                     or (frame.ndim == 3 and frame.shape[2] != 3)):
                 return failure(UnwrapStatus.INVALID_INPUT, f"Camera {index}: unexpected shape or pixel format")
@@ -268,7 +273,18 @@ class TubeUnwrapper:
                                    f"Camera {index}: unexpected localization shape or pixel format")
                 loc_gray.append(frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
 
-        def locate_one(i: int):
+        if body_profiles is not None and len(body_profiles) != 4:
+            return failure(UnwrapStatus.INVALID_INPUT, "Expected four body profiles in camera order")
+
+        r = self.recipe
+        ref_w, ref_h = r.reference_grid
+        reference = r.projection_reference
+        if reference is not None and not reference.matches_grid(ref_w, sensor_widths):
+            reference = None
+
+        def initial_location(i: int):
+            if body_profiles is not None:
+                return (*body_profiles[i], None)
             frame, camera = loc_gray[i], self.recipe.cameras[i]
             try:
                 return (*locate_body_with_fallback(frame, camera), None)
@@ -282,6 +298,22 @@ class TubeUnwrapper:
                         raise ValueError(
                             f"Camera {i + 1} (cam_{i * 90}): {exc}，背景分割失败: {bg_exc}，纹理定位失败: {tex_exc}"
                         ) from tex_exc
+
+        def locate_one(i: int):
+            original = initial_location(i)
+            if reference is None or not reference.unstable_sides(original[0], i):
+                return original
+            # Check the motion of the wall independently of the intensity edge.
+            # Use the measured silhouette only if both flanks are now stable.
+            try:
+                body, camera = locate_body_from_texture(loc_gray[i], r.cameras[i], texture_only=True)
+            except ValueError:
+                return original
+            section = slice(round(body.top) + 105, round(body.bottom) - 105)
+            diameter = float(np.median(body.right[section] - body.left[section]))
+            if abs(diameter / reference.diameters[i] - 1) > .025 or reference.unstable_sides(body, i):
+                return original
+            return body, camera, "texture"
 
         try:
             located = _run_parallel(localization_executor, locate_one, 4)
@@ -297,7 +329,6 @@ class TubeUnwrapper:
             parts.append("纹理定位: " + ", ".join(tex_views))
         message = "；".join(parts)
 
-        r = self.recipe
         projection = self
         phase_calibration_id = None
         phases_updated = False
@@ -313,11 +344,35 @@ class TubeUnwrapper:
                                 for camera, phase in zip(cameras, profile.phases, strict=True))
                 phase_calibration_id = profile.id
                 phases_updated = True
-        ref_w, ref_h = r.reference_grid
         aligned = estimate_ring_alignment(
             gray, geometries, cameras, r.cameras, ref_w, r.trim_px, r.max_view_deg,
         )
+        # A weak overlap must never silently resurrect a reversed legacy recipe.
+        phases = aligned.phases if aligned is not None else tuple(c.phase for c in cameras)
+        if reference is not None and not reference.same_order(phases):
+            return failure(UnwrapStatus.REVIEW, "四路环向顺序与工位标定不符，无法确认拼接，请复核原图")
+        # The contour and overlap thresholds are calibrated on contrast-adjusted
+        # frames. Sample the panorama from the original pixels only for a verified
+        # optical reference that requests it. Other pipe families keep their LUT.
+        surface_frames = gray
+        projection_info = None
         if aligned is not None:
+            if reference is not None:
+                stabilized = reference.apply(aligned, geometries, ref_w, sensor_widths)
+                projection_info = {
+                    "reference": reference.id, "applied": stabilized is not None,
+                    "texture_views": tex_views,
+                    "raw_surface": stabilized is not None and reference.raw_surface,
+                    "measured_phases": [round(p, 3) for p in aligned.phases],
+                    "measured_perspective": round(aligned.perspective, 6),
+                    "pair_correlations": [round(v, 4) for v in aligned.pair_correlations],
+                }
+                if stabilized is not None:
+                    if reference.raw_surface:
+                        surface_frames = loc_gray
+                    geometries, aligned, diameters = stabilized
+                    projection_info.update(measured_diameters=diameters, phases=list(reference.phases),
+                                           perspective=reference.perspective, diameters=list(reference.diameters))
             cameras = tuple(
                 replace(camera, phase=phase, perspective=aligned.perspective)
                 for camera, phase in zip(cameras, aligned.phases, strict=True)
@@ -343,7 +398,7 @@ class TubeUnwrapper:
             alternates = tuple(tuple(h.scaled(sx, sy) for h in group) for group in alternates)
 
         def remap_one(i: int) -> np.ndarray:
-            frame, body, camera, view = gray[i], geometries[i], cameras[i], projection._views[i]
+            frame, body, camera, view = surface_frames[i], geometries[i], cameras[i], projection._views[i]
             strip = np.empty((r.height, view.columns.size), dtype=np.uint8)
             for start in range(0, r.height, 256):
                 rows = slice(start, start + 256)
@@ -363,7 +418,7 @@ class TubeUnwrapper:
         camera_bounds = tuple((c.left, c.right, c.top, c.bottom) for c in cameras)
         return UnwrapResult(UnwrapStatus.OK, image, valid, source, holes, message=message,
                             elapsed_ms=(perf_counter()-started)*1000, camera_bounds=camera_bounds,
-                            phase_calibration_id=phase_calibration_id)
+                            phase_calibration_id=phase_calibration_id, projection_info=projection_info)
 
     def _assemble(
         self, strips: list[np.ndarray], holes: tuple[Hole, ...],

@@ -25,9 +25,6 @@ from typing import Any
 VOICE_STATUS_PHRASES: dict[str, str] = {
     "pass": "检测通过",
     "fail": "检测不通过",
-    "mismatch": "不通过，模板不匹配",
-    "review": "待复核",
-    "error": "检测失败",
 }
 
 DEFAULT_TEST_PHRASE = "语音播报测试，检测通过"
@@ -205,6 +202,8 @@ def phrase_for_result(result: dict | None) -> str:
     if not isinstance(result, dict):
         return ""
     status = str(result.get("status") or "").strip().lower()
+    if status in ("mismatch", "review", "error"):
+        status = "fail"
     return VOICE_STATUS_PHRASES.get(status, "")
 
 

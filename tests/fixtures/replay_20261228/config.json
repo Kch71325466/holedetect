@@ -1,0 +1,31 @@
+{
+  "settings": "5dbf6d72a52040f680964e17425a72debdf0b70605f1e83a47f2b6e7a9563cee",
+  "recipe": "464b1002f28997ddfd97d4ddb2a1bd0483d29acc793bae371cfbd87a2947b0cd",
+  "shape": [
+    1152,
+    7500
+  ],
+  "tolerances": {
+    "max_rotation_deg": 180.0,
+    "max_axial_pct": 5.0,
+    "position_pct": 0.5,
+    "size_pct": 35.0,
+    "shape_iou": 0.55
+  },
+  "modes": [
+    "repeat1",
+    "repeat2",
+    "repeat3",
+    "light97",
+    "light103",
+    "shiftL",
+    "shiftR",
+    "scale995",
+    "scale1005"
+  ],
+  "tests": 191,
+  "health": {
+    "body_locator": "tensorrt",
+    "hole_min_confidence": 0.9
+  }
+}

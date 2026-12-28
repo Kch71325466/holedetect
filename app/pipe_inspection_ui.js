@@ -18,9 +18,6 @@
   const historyReturnLiveBtn = byId("pipeHistoryReturnLiveBtn");
   const historyPassCount = byId("pipeHistoryPassCount");
   const historyFailCount = byId("pipeHistoryFailCount");
-  const historyMismatchCount = byId("pipeHistoryMismatchCount");
-  const historyReviewCount = byId("pipeHistoryReviewCount");
-  const historyErrorCount = byId("pipeHistoryErrorCount");
   const historyFilterButtons = root.querySelectorAll("[data-history-status]");
   const historySearchInput = byId("pipeHistorySearch");
   const historyBatchBtn = byId("pipeHistoryBatchBtn");
@@ -150,18 +147,18 @@
 
   const findingNames = {
     ok: "合格",
-    review: "待复核",
+    review: "疑似异常",
     missing: "漏孔",
     extra: "多孔",
     shifted: "孔位偏移",
     size: "面积异常",
     shape: "形状异常",
-    slug_retained: "孔片未脱落",
+    slug_retained: "孔皮未脱落",
     white_paint: "白漆字",
     cut_mark: "切割痕迹",
   };
   const surfaceDefectPalette = {
-    slug_retained: { stroke: "#ff9f43", fill: "#ff9f4338", label: "#ffc078", badge: "slug", short: "孔片" },
+    slug_retained: { stroke: "#ff9f43", fill: "#ff9f4338", label: "#ffc078", badge: "slug", short: "孔皮" },
     white_paint: { stroke: "#e066ff", fill: "#e066ff28", label: "#f0abfc", badge: "paint", short: "白漆" },
     cut_mark: { stroke: "#ff4d6d", fill: "#ff4d6d30", label: "#ff8fa3", badge: "cut", short: "切痕" },
   };
@@ -201,16 +198,11 @@
     template: "已录入样管",
     pass: "通过",
     fail: "不通过",
-    mismatch: "模板不匹配",
-    review: "待复核",
-    error: "检测失败",
+    error: "不通过",
   };
   const historyPillLabels = {
     pass: "通过",
     fail: "不通过",
-    mismatch: "未匹配",
-    review: "待复核",
-    error: "失败",
   };
   function fallbackActionFor(kind, errText = "") {
     if (kind === "fail") {
@@ -279,7 +271,7 @@
   let historyListController = null;
   let historyRequestIsForeground = false;
   let historyItems = [];
-  let historyCounts = { pass: 0, fail: 0, mismatch: 0, review: 0, error: 0 };
+  let historyCounts = { pass: 0, fail: 0 };
   let latestMismatchStreak = 0;
   let latestMismatchFolders = new Set();
   let historyTotal = 0;
@@ -838,9 +830,10 @@
     const res = activeResult();
     const activeErr = historyMode ? historyDetailError : (error || settings?.error);
     const kind = activeErr ? "error" : res?.status || "";
+    const diagnostic = activeErr ? "error" : res?.failure_kind || kind;
     status.dataset.status = kind;
 
-    let title = statusLabels[kind];
+    let title = activeErr ? (historyMode ? "历史记录读取失败" : "操作失败") : statusLabels[kind];
     let detail = activeErr || "";
 
     if (historyMode && historyLoading) {
@@ -901,14 +894,14 @@
 
     const showAction =
       !(historyMode && historyLoading) &&
-      (kind === "fail" || kind === "mismatch" || kind === "review" || kind === "error");
+      (kind === "fail" || kind === "error");
     if (showAction) {
       const actionMsg = (!activeErr && res?.action)
         ? String(res.action).trim()
-        : fallbackActionFor(kind, activeErr || res?.reason);
+        : fallbackActionFor(diagnostic, activeErr || res?.reason);
       verdictActionText.textContent = actionMsg;
       const inLatestStreak =
-        kind === "mismatch" &&
+        diagnostic === "mismatch" &&
         latestMismatchStreak >= 2 &&
         (!historyMode || latestMismatchFolders.has(selectedHistoryId));
       if (inLatestStreak) {
@@ -1067,7 +1060,7 @@
       const ok = finding.kind === "ok";
       const review = finding.kind === "review";
       const unaligned = review && finding.suspect_kind === "unaligned";
-      const mismatchHole = unaligned && res?.status === "mismatch";
+      const mismatchHole = unaligned && res?.failure_kind === "mismatch";
       const refOnly = isReferenceOnlyFinding(finding);
       const key = `f:${idx}`;
       const highlighted = selectedCompareKey === key;
@@ -1146,7 +1139,7 @@
         const label = [indexPrefix, findingLabel(finding)].filter(Boolean).join(" ");
         const labelColor = surfaceStyle ? surfaceStyle.label : "#ff878e";
         drawLabel(ctx, label, cx, cy, width, height, unit, labelColor);
-      } else if ((viewMode === "compare" || res?.status === "review" || res?.status === "mismatch") && indexPrefix) {
+      } else if ((viewMode === "compare" || res?.failure_kind === "review" || res?.failure_kind === "mismatch") && indexPrefix) {
         drawLabel(ctx, indexPrefix, cx, cy, width, height, unit, "#88f7be");
       }
     }
@@ -1294,7 +1287,7 @@
     const pid = activePipeId();
     const findings = res?.pipe_id === pid ? (res.findings || []) : [];
 
-    const isMismatch = res?.status === "mismatch";
+    const isMismatch = res?.failure_kind === "mismatch";
     const okCount = findings.filter((f) => f.kind === "ok").length;
     const unalignedCount = isMismatch
       ? findings.filter((f) => f.kind === "review" && f.suspect_kind === "unaligned").length
@@ -1305,7 +1298,7 @@
       ? [
           okCount > 0 ? `合格 ${okCount}` : "",
           unalignedCount > 0 ? `未匹配已检出 ${unalignedCount}` : "",
-          reviewCount > 0 ? `待复核 ${reviewCount}` : "",
+          reviewCount > 0 ? `疑似异常 ${reviewCount}` : "",
           defectCount > 0 ? `异常 ${defectCount}` : "",
         ].filter(Boolean).join(" · ")
       : `合格 ${okCount} · 异常 ${defectCount}`;
@@ -1318,7 +1311,7 @@
       }
       compareDrawer.hidden = false;
       if (autoOpen) {
-        compareDrawer.open = res?.status === "review" || isMismatch || (historyMode && defectCount > 0);
+        compareDrawer.open = res?.failure_kind === "review" || isMismatch || (historyMode && defectCount > 0);
       }
       compareDrawerTitle.textContent = historyMode ? "历史检测孔洞明细" : "本次检测孔洞明细";
       compareDrawerSummary.textContent = `${summaryCounts} · 点击行定位`;
@@ -1328,12 +1321,12 @@
         compareDrawer.hidden = false;
         if (autoOpen) compareDrawer.open = true;
         compareDrawerTitle.textContent = historyMode ? "模板与历史孔洞对比" : "模板与本次孔洞对比";
-        if (res?.status === "review" || isMismatch) {
+        if (res?.failure_kind === "review" || isMismatch) {
           const legacyHint = res.hole_count > 0 ? "（该旧记录未保存分割轮廓）" : "";
-          const prefix = isMismatch ? "模板不匹配" : "待复核";
+          const prefix = isMismatch ? "模板不匹配" : "无法可靠判定";
           compareDrawerSummary.textContent = `${prefix}：${res.reason || ""}${legacyHint}`;
         } else {
-          compareDrawerSummary.textContent = res?.status === "error"
+          compareDrawerSummary.textContent = res?.failure_kind === "error"
             ? `检测失败：${res.reason || ""}`
             : "暂无分割对比数据";
         }
@@ -1636,9 +1629,6 @@
       filtered,
       counts.pass || 0,
       counts.fail || 0,
-      counts.mismatch || 0,
-      counts.review || 0,
-      counts.error || 0,
       streak || 0,
       items.map((it) => [
         it.folder_name,
@@ -1833,9 +1823,6 @@
     const prevScrollTop = historyListEl.scrollTop;
     historyPassCount.textContent = String(historyCounts.pass || 0);
     historyFailCount.textContent = String(historyCounts.fail || 0);
-    if (historyMismatchCount) historyMismatchCount.textContent = String(historyCounts.mismatch || 0);
-    historyReviewCount.textContent = String(historyCounts.review || 0);
-    historyErrorCount.textContent = String(historyCounts.error || 0);
     historyCount.textContent = historyFiltered !== historyTotal
       ? `${historyFiltered} / ${historyTotal} 条`
       : `${historyTotal} 条`;
@@ -1867,7 +1854,7 @@
       card.setAttribute("role", "option");
       card.tabIndex = 0;
       card.dataset.folder = item.folder_name;
-      card.dataset.status = item.status || "error";
+      card.dataset.status = item.status || "fail";
 
       const isSelected = historyMode && selectedHistoryId === item.folder_name;
       const isLiveLatest = Boolean(livePipeId && item.pipe_id === livePipeId);
@@ -1905,9 +1892,9 @@
       topRight.className = "history-card-top-right";
 
       const pill = document.createElement("span");
-      const pillClass = historyPillLabels[item.status] ? item.status : "error";
+      const pillClass = historyPillLabels[item.status] ? item.status : "fail";
       pill.className = `history-status-pill ${pillClass}`;
-      pill.textContent = historyPillLabels[item.status] || statusLabels[item.status] || item.status;
+      pill.textContent = historyPillLabels[pillClass];
       topRight.appendChild(pill);
 
       if (!historyBatchMode) {
@@ -1957,10 +1944,10 @@
         meta.appendChild(matchSpan);
       }
 
-      if (item.status === "review" && item.review_count > 0 && item.defect_count === 0) {
+      if (item.failure_kind === "review" && item.review_count > 0 && item.defect_count === 0) {
         const revSpan = document.createElement("span");
         revSpan.className = "history-card-review";
-        revSpan.textContent = `复核 ${item.review_count}`;
+        revSpan.textContent = `疑似异常 ${item.review_count}`;
         meta.appendChild(revSpan);
       }
 
@@ -2033,7 +2020,7 @@
       const data = await api(`/history?${params}`, undefined, controller.signal);
       if (historyListController !== controller) return;
       const nextItems = Array.isArray(data.items) ? data.items : [];
-      const nextCounts = data.counts || { pass: 0, fail: 0, mismatch: 0, review: 0, error: 0 };
+      const nextCounts = data.counts || { pass: 0, fail: 0 };
       const nextTotal = Number(data.total || 0);
       const nextFiltered = Number(data.filtered ?? nextItems.length);
       const nextStreak = Number(data.latest_mismatch_streak || 0);
@@ -2061,7 +2048,7 @@
       if (changed || forceRender) {
         renderHistoryList();
         updateHistoryBanner();
-        if (activeResult()?.status === "mismatch") showStatus();
+        if (activeResult()?.failure_kind === "mismatch") showStatus();
       }
     } catch (err) {
       if (err.name === "AbortError" || historyListController !== controller) return;
@@ -2232,7 +2219,7 @@
           updateViewerHeader();
           updateControls();
           drawOverlay();
-          renderCompareTable(liveResult?.status === "review" || liveResult?.status === "mismatch");
+          renderCompareTable(liveResult?.failure_kind === "review" || liveResult?.failure_kind === "mismatch");
           if (viewMode === "compare") void ensureTemplateLoaded();
         }
       } while (liveResult?.status === "pending");
@@ -2543,7 +2530,7 @@
       try {
         const data = await api(`/result?${new URLSearchParams({ pipe: attempt })}`);
         if (resetToken === liveResetToken && displayed === livePipeId &&
-            (data.result?.status === "error" || data.result?.status === "review" || data.result?.status === "mismatch")) {
+            data.result?.status === "fail") {
           lastCheckedAttempt = attempt;
           liveWatchController?.abort();
           liveResult = data.result;
@@ -2949,7 +2936,7 @@
       } else if (mode === "status_defect") {
         classifyHintEl.textContent = "“不通过”将按漏孔、多孔、白漆字等细类建子目录，多项异常归入「多项异常」；修改从下一根生效。";
       } else {
-        classifyHintEl.textContent = "检测完成后自动归入「通过 / 不通过 / 模板未匹配 / 待复核 / 检测失败」目录，修改从下一根生效。";
+        classifyHintEl.textContent = "检测完成后自动归入「通过 / 不通过」目录，修改从下一根生效。";
       }
     }
   }
@@ -3003,7 +2990,7 @@
           title: "分类规则已更新",
           message: nextMode === "status_defect"
             ? "“不通过”批次将按具体缺陷细类分目录保存（从下一根生效）。"
-            : "将按 5 种判别结果分目录保存（从下一根生效）。",
+            : "将按通过 / 不通过分目录保存（从下一根生效）。",
         },
       );
     });

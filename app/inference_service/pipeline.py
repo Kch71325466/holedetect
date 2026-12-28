@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from math import ceil
+import os
 
 import cv2
 import numpy as np
@@ -22,7 +23,11 @@ WINDOWS = tuple(
     for y in sorted({*range(0, WORK_HEIGHT - TILE + 1, STEP_Y), WORK_HEIGHT - TILE})
     for x in range(0, WORK_WIDTH, STEP_X)
 )
-CONFIDENCE = 0.25
+# Keep weak fragments for reconstructing holes crossing a tile or panorama seam.
+CANDIDATE_CONFIDENCE = 0.25
+CONFIDENCE = float(os.getenv("PIPE_HOLE_CONFIDENCE", "0.90"))
+if not CANDIDATE_CONFIDENCE <= CONFIDENCE <= 1:
+    raise ValueError("PIPE_HOLE_CONFIDENCE must be between 0.25 and 1.0")
 MAX_MASK_BYTES = 64 * 1024 * 1024
 EDGE_CONTACT = 4
 STRIP_CONTEXT = 16
@@ -65,7 +70,7 @@ def model_inputs(canonical, windows):
 
 
 def tile_masks(tile, boxes, scores, coefficients, prototypes):
-    cand = np.flatnonzero((scores > CONFIDENCE) & (scores <= 1))
+    cand = np.flatnonzero((scores > CANDIDATE_CONFIDENCE) & (scores <= 1))
     if not cand.size:
         return
     cand_boxes = boxes[cand]
@@ -82,7 +87,7 @@ def tile_masks(tile, boxes, scores, coefficients, prototypes):
     tile_scores = scores[anchors].astype(np.float32)
     rectangles = raw_boxes.copy()
     rectangles[:, 2:] -= rectangles[:, :2]
-    indices = cv2.dnn.NMSBoxes(rectangles.tolist(), tile_scores.tolist(), CONFIDENCE, 0.70)
+    indices = cv2.dnn.NMSBoxes(rectangles.tolist(), tile_scores.tolist(), CANDIDATE_CONFIDENCE, 0.70)
     indices = np.asarray(indices, dtype=np.intp).ravel()[:300]
     if not indices.size:
         return
@@ -227,7 +232,8 @@ def _resolve_edge_masks(kept, found):
         area = np.count_nonzero(pixels)
         matches = [(other, *_overlap_with_full_mask(pixels, origin, mask, full_origin))
                    for other, mask, full_origin in complete if other.tile != key.tile]
-        if any(overlap >= FRAGMENT_MASK_COVERAGE * area for _, overlap, _ in matches):
+        if any(overlap >= FRAGMENT_MASK_COVERAGE * area and not (other.score < CONFIDENCE <= key.score)
+               for other, overlap, _ in matches):
             discarded.add(key)
             continue
         partners = [(other, offset) for other, overlap, offset in matches
@@ -278,7 +284,11 @@ def prepare_canonical_padded(image, cut_x):
     return padded
 
 
-def segment_padded(padded, width, height, cut_x, runner):
+def accepted_holes(holes, threshold=CONFIDENCE):
+    return [hole for hole in holes if hole["score"] >= threshold]
+
+
+def segment_padded(padded, width, height, cut_x, runner, *, threshold=CONFIDENCE):
     found: dict[TileBox, PackedMask] = {}
     mask_bytes = 0
     batches = [WINDOWS[offset:offset + runner.batch_size] for offset in range(0, len(WINDOWS), runner.batch_size)]
@@ -303,7 +313,9 @@ def segment_padded(padded, width, height, cut_x, runner):
                     raise MaskBudgetExceeded("Panorama exceeds the candidate mask budget")
                 found[key] = mask
 
-    kept = merge_holes(list(found), WORK_WIDTH)
+    # The detail classifier needs weak masks, but they must not suppress an
+    # overlapping hole that passes the final count threshold on another tile.
+    kept = merge_holes(list(found), WORK_WIDTH, protection_score=CONFIDENCE)
     discarded, joins = _resolve_edge_masks(kept, found)
     candidates = []
     for key in kept:
@@ -318,10 +330,10 @@ def segment_padded(padded, width, height, cut_x, runner):
         display_hole(key, pixels, (origin[0] - key.tile[0], origin[1] - key.tile[1]), width, height, cut_x)
         for key, origin, pixels, _ in _suppress_nested_masks(candidates)
     ]
-    return holes
+    return accepted_holes(holes, threshold)
 
 
-def segment(image, cut_x, runner):
+def segment(image, cut_x, runner, *, threshold=CONFIDENCE):
     height, width = image.shape
     padded = prepare_canonical_padded(image, cut_x)
-    return segment_padded(padded, width, height, cut_x, runner)
+    return segment_padded(padded, width, height, cut_x, runner, threshold=threshold)

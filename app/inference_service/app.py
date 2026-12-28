@@ -7,6 +7,7 @@ import re
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
@@ -15,11 +16,16 @@ import numpy as np
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
+
+from .body import BodyRunner, MAX_TILES, TILE as BODY_TILE
 from starlette.routing import Route
 
 from .backends import BACKENDS, load_backend
-from .pipeline import TILE, WORK_WIDTH, MaskBudgetExceeded, prepare_canonical_padded, segment, segment_padded
+from .pipeline import (
+    TILE, WORK_WIDTH, CANDIDATE_CONFIDENCE, CONFIDENCE, MaskBudgetExceeded,
+    accepted_holes, prepare_canonical_padded, segment, segment_padded,
+)
 from .surface_defects import (
     SurfaceDefectBundle,
     detect_detail_defects,
@@ -159,7 +165,9 @@ def infer(
                     paint_anomalies = detect_white_paint(
                         canonical, surface_bundle.paint_runner, width, height, cut_x,
                     )
-            holes = segment_padded(padded, width, height, cut_x, runner)
+            # Surface analysis needs the unfiltered mask evidence to distinguish
+            # retained slugs from open holes. Count holes only after that step.
+            holes = segment_padded(padded, width, height, cut_x, runner, threshold=CANDIDATE_CONFIDENCE)
             detail_anomalies = (
                 detect_detail_defects(padded, surface_bundle.detail_runner, holes, width, height, cut_x)
                 if surface_bundle.detail_runner is not None
@@ -173,7 +181,7 @@ def infer(
             )
             anomalies = detail_anomalies + paint_anomalies
         else:
-            holes = segment(image, cut_x, runner)
+            holes = segment(image, cut_x, runner, threshold=CANDIDATE_CONFIDENCE)
     except MaskBudgetExceeded as exc:
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
@@ -190,7 +198,9 @@ def infer(
         "height": height,
         "backend": backend,
         "elapsed_ms": round((perf_counter() - start) * 1000, 2),
-        "holes": holes,
+        "holes": accepted_holes(holes),
+        "hole_min_confidence": CONFIDENCE,
+        "filtered_hole_count": sum(h["score"] < CONFIDENCE for h in holes),
     }
     if has_aux:
         result["anomalies"] = anomalies
@@ -216,6 +226,8 @@ def create_app(enabled=None, model_dir=None, *, load_runner=load_backend):
         runners = {}
         surface_bundles: dict[str, SurfaceDefectBundle] = {}
         statuses = {name: {"available": False, "detail": "Backend is disabled"} for name in BACKENDS}
+        app.state.body_runner = None
+        app.state.body_lock = asyncio.Lock()
         app.state.runners = runners
         app.state.surface_bundles = surface_bundles
         app.state.statuses = statuses
@@ -225,6 +237,11 @@ def create_app(enabled=None, model_dir=None, *, load_runner=load_backend):
         app.state.warmup_running = False
 
         def close_runners():
+            if app.state.body_runner is not None:
+                try:
+                    app.state.body_runner.close()
+                except Exception:
+                    LOG.exception("Could not close pipe body model")
             seen_aux = set()
             for name, bundle in surface_bundles.items():
                 for aux in (bundle.detail_runner, bundle.paint_runner):
@@ -244,30 +261,48 @@ def create_app(enabled=None, model_dir=None, *, load_runner=load_backend):
         shared_paint_runner = None
         try:
             for name in enabled:
+                started = perf_counter()
+                with_surface = load_runner is load_backend and model_dir.is_dir()
+                load_aux = partial(load_surface_bundle, name, model_dir, shared_paint_runner=shared_paint_runner)
+                # Distinct TensorRT contexts and streams can compile and probe in parallel.
+                surface_task = None
+                if with_surface and name == "tensorrt":
+                    surface_task = loop.run_in_executor(aux_executor, load_aux)
                 try:
                     runner = await loop.run_in_executor(executor, load_runner, name, model_dir)
                 except Exception as exc:
                     statuses[name]["detail"] = str(exc) or type(exc).__name__
                     LOG.warning("%s backend unavailable: %s", name, statuses[name]["detail"])
-                else:
-                    runners[name] = runner
-                    statuses[name] = {"available": True}
-                    if getattr(runner, "model_id", None):
-                        statuses[name]["model_id"] = runner.model_id
-                    if getattr(runner, "device_label", None):
-                        statuses[name]["device"] = runner.device_label
-                    if load_runner is load_backend and model_dir.is_dir():
-                        bundle = await loop.run_in_executor(
-                            executor,
-                            lambda n=name, p=shared_paint_runner: load_surface_bundle(
-                                n, model_dir, shared_paint_runner=p,
-                            ),
-                        )
-                        if bundle.paint_runner is not None:
-                            shared_paint_runner = bundle.paint_runner
-                        surface_bundles[name] = bundle
-                        statuses[name]["surface_defects"] = bundle.status()
-                    LOG.info("%s backend passed its startup probe", name)
+                    if surface_task is not None:
+                        bundle = await surface_task
+                        if bundle.paint_runner is shared_paint_runner:
+                            bundle.paint_runner = None
+                        await loop.run_in_executor(aux_executor, bundle.close)
+                    continue
+                runners[name] = runner
+                status = {"available": True}
+                if getattr(runner, "model_id", None):
+                    status["model_id"] = runner.model_id
+                if getattr(runner, "device_label", None):
+                    status["device"] = runner.device_label
+                if with_surface:
+                    if surface_task is None:
+                        surface_task = loop.run_in_executor(executor, load_aux)
+                    bundle = await surface_task
+                    if bundle.paint_runner is not None:
+                        shared_paint_runner = bundle.paint_runner
+                    surface_bundles[name] = bundle
+                    status["surface_defects"] = bundle.status()
+                statuses[name] = status
+                LOG.info("%s startup probe completed in %.2fs", name, perf_counter() - started)
+            if (runners and load_runner is load_backend and model_dir == DEFAULT_MODEL_DIR
+                    and os.getenv("PIPE_BODY_LOCATOR") != "classic"):
+                try:
+                    mode = "tensorrt" if "tensorrt" in runners else "cpu"
+                    app.state.body_runner = await loop.run_in_executor(executor, BodyRunner, mode)
+                    LOG.info("Pipe body YOLO11n-Seg ready on %s", app.state.body_runner.backend)
+                except Exception:
+                    LOG.exception("Pipe body model unavailable, preserving classical localization")
             yield
         finally:
             try:
@@ -280,9 +315,25 @@ def create_app(enabled=None, model_dir=None, *, load_runner=load_backend):
         state = request.app.state
         ready = bool(state.runners)
         return JSONResponse(
-            {"status": "ok" if ready else "unavailable", "backends": state.statuses},
+            {"status": "ok" if ready else "unavailable", "backends": state.statuses,
+             "hole_min_confidence": CONFIDENCE, "body_locator": getattr(state.body_runner, "backend", None)},
             status_code=200 if ready else 503,
         )
+
+    async def body_route(request):
+        state = request.app.state
+        body = state.body_runner
+        if body is None:
+            raise HTTPException(503, "Pipe body model unavailable")
+        if state.body_lock.locked():
+            raise HTTPException(503, "Pipe body model busy")
+        async with state.body_lock:
+            kind, payload = await read_body(request)
+            tile = BODY_TILE * BODY_TILE
+            if kind != "application/octet-stream" or not 0 < len(payload) <= MAX_TILES * tile or len(payload) % tile:
+                raise HTTPException(422, "Expected packed 640x640 Mono8 tiles")
+            output = await asyncio.get_running_loop().run_in_executor(state.executor, body.predict, payload)
+            return Response(output, media_type="application/octet-stream", headers={"X-Body-Backend": body.backend})
 
     async def segment_route(request):
         params = request.query_params
@@ -368,6 +419,7 @@ def create_app(enabled=None, model_dir=None, *, load_runner=load_backend):
     return Starlette(
         routes=[
             Route("/health", health),
+            Route("/v1/pipe-body", body_route, methods=["POST"]),
             Route("/v1/segment", segment_route, methods=["POST"]),
             Route("/v1/warmup", warmup_route, methods=["POST"]),
         ],

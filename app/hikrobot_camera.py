@@ -758,7 +758,7 @@ class HikRobotService:
             from tube_unwrap_bridge import TubeUnwrapBridge
             self.unwrap_bridge = TubeUnwrapBridge(localization_executor=self.preview_executor)
             self.output_sizes = self.unwrap_bridge.output_sizes
-            self._log("INFO", "钢管展开模块已加载: tube_unwrap 0.1.2")
+            self._log("INFO", f"钢管展开模块已加载: tube_unwrap 0.2.1 · 主体定位 {self.unwrap_bridge.locator}")
         except Exception as exc:
             self.unwrap_bridge = None
             self.unwrap_bridge_error = str(exc)
@@ -820,6 +820,7 @@ class HikRobotService:
                     "captured_at": manifest.get("captured_at", ""),
                     "algorithm": unwrapped.get("algorithm", ""),
                     "algorithm_version": unwrapped.get("algorithm_version", ""),
+                    "body_localization": unwrapped.get("body_localization"),
                     "status": unwrapped.get("status", "ok"),
                     "message": unwrapped.get("message", ""),
                     "elapsed_ms": unwrapped.get("elapsed_ms", 0),
@@ -2426,6 +2427,7 @@ class HikRobotService:
                     phase_calibration_id = getattr(bridge_result, "phase_calibration_id", None)
                     bridge_status = bridge_result.status
                     bridge_message = bridge_result.message
+                    body_localization = getattr(bridge_result, "body_localization", None)
                     if bridge_message:
                         self._log("INFO", f"{pipe_id} {bridge_message}")
                     bridge_elapsed_ms = bridge_result.elapsed_ms
@@ -2441,7 +2443,8 @@ class HikRobotService:
                         "height": unwrapped_height,
                         "angle_order": [0, 90, 180, 270],
                         "algorithm": "tube_unwrap",
-                        "algorithm_version": "0.1.2",
+                        "algorithm_version": "0.2.1",
+                        "body_localization": body_localization,
                         "status": bridge_status,
                         "message": bridge_message,
                         "elapsed_ms": round(bridge_elapsed_ms, 2),

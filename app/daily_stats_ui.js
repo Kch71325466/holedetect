@@ -75,9 +75,6 @@
   const STATUS_META = {
     pass: { label: "通过", pill: "pass", color: "#5be8a3" },
     fail: { label: "不通过", pill: "fail", color: "#ff6b78" },
-    mismatch: { label: "未匹配", pill: "mismatch", color: "#9b92ff" },
-    review: { label: "待复核", pill: "review", color: "#efc36c" },
-    error: { label: "失败", pill: "error", color: "#d46d79" },
   };
   const CATEGORY_LABELS = {
     hole: "孔洞缺陷",
@@ -92,7 +89,7 @@
     shifted: "孔位偏移",
     size: "面积异常",
     shape: "形状异常",
-    slug_retained: "孔片未脱落",
+    slug_retained: "孔皮未脱落",
     white_paint: "白漆字",
     cut_mark: "切割痕迹",
   };
@@ -298,12 +295,7 @@
       heroTitle.textContent = data.is_today ? "今日总体良品率" : `${data.date} 总体良品率`;
     }
     if (heroSub) {
-      const hasUndecided = (s.counts.review + s.counts.error) > 0;
-      if (hasUndecided && s.decided_yield_rate != null) {
-        heroSub.textContent = `通过 ${s.counts.pass} / 共 ${s.total} 根 · 不含待复核与失败为 ${s.decided_yield_rate.toFixed(1)}%（${s.counts.pass}/${s.decided_total}）`;
-      } else {
-        heroSub.textContent = `通过 ${s.counts.pass} 根，异常 ${s.non_pass} 根（共 ${s.total} 根钢管）`;
-      }
+      heroSub.textContent = `通过 ${s.counts.pass} 根，不通过 ${s.counts.fail} 根（共 ${s.total} 根钢管）`;
     }
 
     if (deltaRow) {
@@ -334,7 +326,7 @@
       const cur = s.current_streak;
       const statusLabel = cur ? (STATUS_META[cur.status]?.label || cur.status) : "";
       const cls = cur
-        ? (cur.status === "pass" ? "streak-ok" : cur.status === "mismatch" ? "streak-mismatch" : cur.status === "review" ? "streak-review" : "streak-fail")
+        ? (cur.status === "pass" ? "streak-ok" : "streak-fail")
         : "";
       streakBox.innerHTML = `
         <div>最长连续通过 <strong>${s.longest_pass_streak} 根</strong></div>
@@ -362,7 +354,7 @@
     }
 
     // Segmented composition bar & legend
-    const order = ["pass", "fail", "mismatch", "review", "error"];
+    const order = ["pass", "fail"];
     if (compBar) {
       compBar.replaceChildren();
       for (const key of order) {
@@ -470,9 +462,6 @@
       const segments = [
         ["pass", h.pass, "#58e0b5"],
         ["fail", h.fail, "#ff6b78"],
-        ["mismatch", h.mismatch, "#9b92ff"],
-        ["review", h.review, "#efc36c"],
-        ["error", h.error, "#d46d79"],
       ];
       for (const [, val, fill] of segments) {
         if (!val) continue;
@@ -529,8 +518,7 @@
           <strong>${String(h.hour).padStart(2, "0")}:00 – ${String(h.hour).padStart(2, "0")}:59</strong>
           <div class="tt-row"><span>检测总数</span><span>${h.total} 根</span></div>
           <div class="tt-row"><span>通过良品</span><span style="color:#7cf0bd">${h.pass} 根</span></div>
-          <div class="tt-row"><span>不通过/未匹配</span><span style="color:#ff9aa3">${h.fail + h.mismatch} 根</span></div>
-          <div class="tt-row"><span>待复核/失败</span><span style="color:#f4d38a">${h.review + h.error} 根</span></div>
+          <div class="tt-row"><span>不通过</span><span style="color:#ff9aa3">${h.fail} 根</span></div>
           <div class="tt-row"><span>时段良品率</span><span style="color:#79e5ff">${rateText}</span></div>
         `;
         const stageRect = hourlyChartStage.getBoundingClientRect();
@@ -708,7 +696,7 @@
           </thead>
           <tbody>
             ${list.map((item) => {
-              const meta = STATUS_META[item.status] || { label: item.status, pill: "error" };
+              const meta = STATUS_META[item.status] || STATUS_META.fail;
               return `
                 <tr data-folder="${escapeHtml(item.folder_name)}">
                   <td style="font-family:var(--mono);color:#9eb7bf">${escapeHtml(shortTime(item.captured_at || item.inspected_at))}</td>

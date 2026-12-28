@@ -109,7 +109,14 @@ def _raw_contours(
         if perimeter == 0:
             continue
         if 4 * np.pi * area / perimeter**2 < settings.minimum_compactness:
-            continue
+            # Pixel stair-steps on an oblique bore can inflate its perimeter as
+            # illumination changes. Only reconsider large, nearly convex regions.
+            # Keep the original pixels and the same compactness threshold.
+            if min(w, h) < 2 * settings.min_diameter_px or area < .85 * cv2.contourArea(cv2.convexHull(contour)):
+                continue
+            smooth_length = cv2.arcLength(cv2.approxPolyDP(contour, 1.0, True), True)
+            if smooth_length <= 0 or 4 * np.pi * area / smooth_length**2 < settings.minimum_compactness:
+                continue
         accepted.append((points + (x0, first_row)).astype(np.float32))
     return accepted
 

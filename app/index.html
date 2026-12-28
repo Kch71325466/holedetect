@@ -20,11 +20,7 @@
             <path d="M20 13v14M13 20h14" />
           </svg>
         </div>
-        <div>
-          <div class="eyebrow">HIKROBOT MVS / LINE SCAN ACQUISITION</div>
-          <h1>方圆钢管视觉检测控制台</h1>
-          <p>MV-CL024-91GM · PHOTOELECTRIC TRIGGER · 4 CHANNELS</p>
-        </div>
+        <h1>方圆钢管视觉检测控制台</h1>
       </div>
 
       <nav class="view-tabs" aria-label="视图切换">
@@ -357,7 +353,7 @@
                 <label class="field">
                   <span>分类规则</span>
                   <select id="captureClassifyMode" aria-label="图片分类存储规则">
-                    <option value="status">按 5 种判别结果分目录</option>
+                    <option value="status">按通过 / 不通过分目录</option>
                     <option value="status_defect">判别结果 + 缺陷细类</option>
                   </select>
                 </label>
@@ -415,18 +411,12 @@
           <div class="inspection-history-stats" id="pipeHistoryStats" aria-label="历史结果统计">
             <span class="hstat ok">通过 <strong id="pipeHistoryPassCount">0</strong></span>
             <span class="hstat fail">不通过 <strong id="pipeHistoryFailCount">0</strong></span>
-            <span class="hstat mismatch">未匹配 <strong id="pipeHistoryMismatchCount">0</strong></span>
-            <span class="hstat review">复核 <strong id="pipeHistoryReviewCount">0</strong></span>
-            <span class="hstat error">失败 <strong id="pipeHistoryErrorCount">0</strong></span>
           </div>
 
           <div class="inspection-history-filters" id="pipeHistoryFilters" role="tablist" aria-label="按结果筛选">
             <button type="button" role="tab" data-history-status="" aria-selected="true" class="active">全部</button>
             <button type="button" role="tab" data-history-status="pass" aria-selected="false">通过</button>
             <button type="button" role="tab" data-history-status="fail" aria-selected="false">不通过</button>
-            <button type="button" role="tab" data-history-status="mismatch" aria-selected="false">未匹配</button>
-            <button type="button" role="tab" data-history-status="review" aria-selected="false">待复核</button>
-            <button type="button" role="tab" data-history-status="error" aria-selected="false">失败</button>
           </div>
 
           <div class="inspection-history-search-wrap">
@@ -574,10 +564,10 @@
           <div class="inspection-legend" aria-label="掩膜图例">
             <span class="legend-ok">合格孔</span>
             <span class="legend-mismatch">未匹配孔</span>
-            <span class="legend-review">待复核孔</span>
+            <span class="legend-review">疑似异常孔</span>
             <span class="legend-defect">异常孔</span>
             <span class="legend-missing">漏孔位置</span>
-            <span class="legend-slug">孔片未脱落</span>
+            <span class="legend-slug">孔皮未脱落</span>
             <span class="legend-paint">白漆字</span>
             <span class="legend-cut">切割痕迹</span>
             <span class="legend-template">模板参考轮廓</span>
@@ -751,7 +741,7 @@
                 <div class="inspection-classify-body" id="pipeClassifyBody">
                   <label class="voice-field-label" for="pipeClassifyMode">分类规则</label>
                   <select id="pipeClassifyMode" aria-label="图片分类存储规则">
-                    <option value="status">按 5 种判别结果（通过/不通过/未匹配/复核/失败）</option>
+                    <option value="status">按通过 / 不通过分目录</option>
                     <option value="status_defect">判别结果 + 缺陷细类（不通过按具体缺陷细分）</option>
                   </select>
                   <div class="inspection-classify-checks">
@@ -878,7 +868,7 @@
                   <span class="daily-kpi-note" id="dailyKpiPassNote"></span>
                 </div>
                 <div class="daily-kpi-cell">
-                  <span class="daily-kpi-label">异常 / 不通过</span>
+                  <span class="daily-kpi-label">不通过</span>
                   <div class="daily-kpi-value-row">
                     <strong class="daily-kpi-num nonpass" id="dailyKpiNonPass">0</strong>
                     <span class="daily-kpi-unit">根</span>
@@ -928,9 +918,6 @@
                 <div class="daily-chart-legend">
                   <span><i class="daily-legend-swatch" style="background:#58e0b5"></i>通过</span>
                   <span><i class="daily-legend-swatch" style="background:#ff6b78"></i>不通过</span>
-                  <span><i class="daily-legend-swatch" style="background:#9b92ff"></i>模板不匹配</span>
-                  <span><i class="daily-legend-swatch" style="background:#efc36c"></i>待复核</span>
-                  <span><i class="daily-legend-swatch" style="background:#d46d79"></i>失败</span>
                   <span><i class="daily-legend-line"></i>时段良品率 (%)</span>
                 </div>
               </div>

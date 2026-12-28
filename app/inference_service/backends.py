@@ -7,6 +7,8 @@ from contextlib import ExitStack, contextmanager
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
+from time import perf_counter
 
 import numpy as np
 
@@ -146,6 +148,19 @@ class OrtRunner:
         return self.session.run(list(OUTPUTS), {INPUT: inputs})
 
 
+_logger_lock = Lock()
+_rtx_logger = None
+
+
+def get_trt_logger(trt):
+    # Both runtimes register a process-wide logger, which must outlive both engines.
+    global _rtx_logger
+    with _logger_lock:
+        if _rtx_logger is None:
+            _rtx_logger = trt.Logger(trt.Logger.WARNING)
+        return _rtx_logger
+
+
 class RtxRuntimeCache:
     """Keep the native cache and runtime config alive for the lifetime of a context."""
 
@@ -155,7 +170,8 @@ class RtxRuntimeCache:
         folder = Path(os.environ.get("PIPE_INFERENCE_CACHE_DIR") or default)
         self.path = folder / f"{path.stem}.{self.artifact_id[:12]}.rtcache"
         self.config = self.cache = None
-        self.loaded = False
+        self._saved_size = 0
+        self._probed = False
 
     def create_context(self, engine):
         if not hasattr(engine, "create_runtime_config"):
@@ -165,18 +181,26 @@ class RtxRuntimeCache:
             self.cache = self.config.create_runtime_cache()
             if self.path.is_file():
                 try:
-                    self.loaded = bool(self.cache.deserialize(self.path.read_bytes()))
+                    blob = self.path.read_bytes()
+                    if self.cache.deserialize(blob):
+                        self._saved_size = len(blob)
+                    del blob
                 except Exception as exc:
                     LOG.warning("Cannot load %s: %s", self.path.name, exc)
-                if not self.loaded:
+                if not self._saved_size:
                     LOG.warning("Rebuilding TensorRT cache %s", self.path.name)
                     self.cache = self.config.create_runtime_cache()
-            self.config.set_runtime_cache(self.cache)
+            if not self.config.set_runtime_cache(self.cache):
+                raise RuntimeError("Could not attach TensorRT runtime cache")
+            if not self._saved_size:
+                LOG.info("Compiling TensorRT kernels for %s", self.path.name)
+            started = perf_counter()
             context = engine.create_execution_context(self.config)
             if context is None:
                 raise RuntimeError("Could not create cached execution context")
-            if self.loaded:
-                LOG.info("TensorRT cache hit: %s", self.path.name)
+            LOG.info("%s: %s (context %.2fs)",
+                     "TensorRT cache hit" if self._saved_size else "TensorRT cold start",
+                     self.path.name, perf_counter() - started)
             return context
         except Exception as exc:
             LOG.warning("Using uncached TensorRT context for %s: %s", self.path.name, exc)
@@ -184,15 +208,20 @@ class RtxRuntimeCache:
             return engine.create_execution_context()
 
     def save_after_probe(self):
-        """Only publish after warmup passed. A read-only disk must not disable GPU inference."""
-        if self.cache is None or self.loaded:
+        self._probed = True
+        if not self._saved_size:
+            self.save_if_grown()
+
+    def save_if_grown(self):
+        """Capture late JIT kernels on clean shutdown, never publish a failed probe."""
+        if self.cache is None or not self._probed:
             return
         try:
             data = self.cache.serialize()
             if data is None:
                 return
             blob = bytes(data)
-            if not blob:
+            if len(blob) <= self._saved_size:
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             stream = NamedTemporaryFile(dir=self.path.parent, suffix=".tmp", delete=False)
@@ -203,7 +232,7 @@ class RtxRuntimeCache:
                 tmp.replace(self.path)
             finally:
                 tmp.unlink(missing_ok=True)
-            self.loaded = True
+            self._saved_size = len(blob)
             LOG.info("Saved TensorRT cache: %s (%d bytes)", self.path.name, len(blob))
         except Exception as exc:
             LOG.warning("Cannot save TensorRT cache %s: %s", self.path.name, exc)
@@ -229,7 +258,7 @@ class RtxRunner:
         self.runtime = self.engine = self.context = self.runtime_cache = None
         try:
             with self.current_device():
-                self.logger = trt.Logger(trt.Logger.WARNING)
+                self.logger = get_trt_logger(trt)
                 self.runtime = trt.Runtime(self.logger)
                 engine_bytes = path.read_bytes()
                 self.runtime_cache = RtxRuntimeCache(path, engine_bytes)
@@ -396,6 +425,8 @@ class RtxRunner:
     def close(self):
         try:
             with self.current_device():
+                if self.runtime_cache is not None:
+                    self.runtime_cache.save_if_grown()
                 self.context = self.runtime_cache = self.engine = self.runtime = None
                 self.resources.close()
         finally:

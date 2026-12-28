@@ -1,2 +1,25 @@
 *.onnx filter=lfs diff=lfs merge=lfs -text
 *.engine filter=lfs diff=lfs merge=lfs -text
+
+# deploy.py checks files.json against the exact bytes of the Windows package.
+/*.bat text eol=crlf
+/*.txt text eol=crlf
+/deploy.py text eol=crlf
+/ROI_LUT_*.md text eol=lf
+app/**/*.json text eol=crlf
+app/*.html text eol=lf
+app/*.js text eol=lf
+app/app.js text eol=crlf
+app/*.css text eol=crlf
+app/daily_stats.css text eol=lf
+app/**/*.py text eol=crlf
+app/pipe_*.py text eol=lf
+app/unwrap_output.py text eol=lf
+app/voice_announcer.py text eol=lf
+app/inference_service/*.py text eol=lf
+app/inference_service/body.py text eol=crlf
+app/tube_unwrap/ring_alignment.py text eol=lf
+
+# Keep the mixed line endings of the locator and regression files verbatim.
+app/tube_unwrap/body_locator.py -text !eol
+tests/** -text

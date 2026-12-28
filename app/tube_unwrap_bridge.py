@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +16,9 @@ import cv2
 import numpy as np
 
 from tube_unwrap import HoleSettings, PhaseCalibration, Recipe, TubeUnwrapper, UnwrapStatus
+from tube_unwrap.body_locator import locate_views
 from tube_unwrap.geometry import CameraCalibration
+from tube_unwrap.ring_alignment import ProjectionReference
 from tube_unwrap.panorama_seam import PanoramaSeam, present_panorama
 from unwrap_output import CLIPPED_FACES_ID, OUTLINE_REVIEW_ID, OUTLINE_REVIEW_MESSAGE, OutputSizes
 
@@ -33,6 +37,7 @@ class BridgeResult:
     input_shapes: Tuple[Tuple[int, int], ...]
     panorama_seam: Optional[PanoramaSeam] = None
     phase_calibration_id: str | None = None
+    body_localization: dict | None = None
 
     @property
     def ok(self) -> bool:
@@ -336,6 +341,12 @@ class TubeUnwrapBridge:
         self.recipe_path = Path(recipe_path)
         self.localization_executor = localization_executor
         self.config = json.loads(self.recipe_path.read_text(encoding="utf-8"))
+        self.locator = os.environ.get("PIPE_BODY_LOCATOR", self.config.get("body_locator", "classic"))
+        reference = self.config.get("projection_reference")
+        self.projection_reference = (ProjectionReference(**reference)
+                                     if self.locator in ("hybrid", "classic") and reference is not None else None)
+        if self.locator not in ("classic", "yolo", "hybrid"):
+            raise ValueError("钢管主体定位模式必须为 classic、yolo 或 hybrid")
         if self.config.get("panorama_seam", "auto") not in ("auto", "fixed"):
             raise ValueError("展开图切口模式必须为 auto 或 fixed")
         if len(self.config.get("cameras", [])) != 4:
@@ -399,6 +410,7 @@ class TubeUnwrapBridge:
             max_view_deg=float(self.config.get("max_view_deg", 68.0)),
             hole_settings=HoleSettings(**self.config.get("hole_settings", {})),
             nominal_phase_calibration=PhaseCalibration(**profile) if profile is not None else None,
+            projection_reference=self.projection_reference,
         )
 
     def process_packets(self, packets: Dict[int, Any], *, output_size: tuple[int, int] | None = None) -> BridgeResult:
@@ -436,6 +448,15 @@ class TubeUnwrapBridge:
                 image = image.copy()
             raw_arrays.append(image)
             shapes.append((int(packet.width), int(packet.height)))
+
+        started_all = perf_counter()
+        detail = {"mode": "classic"}
+        # Preserve the existing four-face review path for a truncated tail.
+        clipped = all(_textured_span(a[-96:]) is not None for a in raw_arrays)
+        if self.locator != "classic" and not clipped:
+            modeled = self._model_result(raw_arrays, shapes, output_size, started_all, detail)
+            if modeled is not None:
+                return modeled
 
         def prepare_one(slot: int) -> Tuple[np.ndarray, Tuple[int, int]]:
             raw = raw_arrays[slot]
@@ -484,8 +505,13 @@ class TubeUnwrapBridge:
             started = perf_counter()
             # With all four tails still in view at the frame boundary, a weld
             # can win the end search and silently crop part of the tube.
-            clipped = all(_textured_span(a[-96:]) is not None for a in raw_arrays)
             faces = _flat_faces(raw_arrays, arrays, bounds_list, recipe, clipped=True) if clipped else None
+            # Texture in the last rows alone need not indicate a clipped pipe.
+            # A confirmed clipped-face result must still take the review path.
+            if clipped and faces is None and self.locator != "classic":
+                modeled = self._model_result(raw_arrays, shapes, output_size, started_all, detail)
+                if modeled is not None:
+                    return modeled
             if faces is None:
                 loc_frames = raw_arrays if any(a is not r for a, r in zip(arrays, raw_arrays)) else None
                 result = TubeUnwrapper(recipe).process(
@@ -524,23 +550,60 @@ class TubeUnwrapBridge:
                 input_shapes=tuple(shapes),
             )
 
+        return self._finish(result, recipe, shapes, detail, started_all)
+
+    def _model_result(self, raw_arrays, shapes, output_size, started_all, detail):
+        try:
+            url = os.environ.get("PIPE_INFERENCE_URL")
+            if not url:
+                raise RuntimeError("本机推理服务未配置")
+            # Keep nominal optical widths for phase selection. Only the measured
+            # profiles, not masked or downsampled pixels, enter the projection.
+            nominal = self._build_recipe(raw_arrays, [(0, a.shape[0]-1) for a in raw_arrays], output_size)
+            profiles, body_info = locate_views(raw_arrays, nominal.cameras, self.locator, url,
+                                               self.localization_executor)
+            bounds = [(round(b.top), round(b.bottom)) for b, _ in profiles]
+            recipe = self._build_recipe(raw_arrays, bounds, output_size)
+            arrays = [self._apply_contrast(slot, raw) for slot, raw in enumerate(raw_arrays)]
+            result = TubeUnwrapper(recipe).process(arrays, body_profiles=profiles, localization_frames=raw_arrays,
+                                                    localization_executor=self.localization_executor)
+            if result.status == UnwrapStatus.OK and result.image is not None:
+                return self._finish(result, recipe, shapes, body_info, started_all)
+            raise ValueError(result.message or "模型定位未通过展开校验")
+        except Exception as exc:
+            detail["fallback"] = str(exc)[:160]
+            logging.getLogger(__name__).warning("YOLO 主体定位回退到传统定位: %s", exc)
+            return None
+
+    def _finish(self, result, recipe, shapes, detail, started_all):
         seam = None
         image = result.image
-        seam_ms = 0.0
         if image is not None and result.status == UnwrapStatus.OK:
-            started = perf_counter()
             image, seam = present_panorama(image, result.holes, self.config.get("panorama_seam", "auto"))
-            seam_ms = (perf_counter() - started) * 1000.0
         calibration_bounds = result.camera_bounds or tuple(
             (float(camera.left), float(camera.right), float(camera.top), float(camera.bottom))
             for camera in recipe.cameras
         )
+        messages = [result.message] if result.message else []
+        if getattr(result, "projection_info", None):
+            detail["projection"] = result.projection_info
+            if result.projection_info["applied"]:
+                messages.append("稳定标定")
+        if detail.get("fallback"):
+            messages.append("主体定位已回退到传统算法")
+        elif detail["mode"] != "classic":
+            refined = detail["views"].count("refined")
+            text = f"主体 YOLO · {detail['backend'].upper()}"
+            if detail["mode"] == "hybrid":
+                text += f" · 边缘精修 {refined}/4"
+            messages.append(text)
         return BridgeResult(
+            body_localization=detail,
             status=result.status.value,
             image=image,
             panorama_seam=seam,
-            message=result.message,
-            elapsed_ms=float(result.elapsed_ms) + seam_ms,
+            message="；".join(messages),
+            elapsed_ms=(perf_counter() - started_all) * 1000,
             hole_count=len(result.holes),
             bounds=calibration_bounds,
             input_shapes=tuple(shapes),
