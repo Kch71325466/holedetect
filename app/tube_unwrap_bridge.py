@@ -17,7 +17,10 @@ import numpy as np
 
 from tube_unwrap import HoleSettings, PhaseCalibration, Recipe, TubeUnwrapper, UnwrapStatus
 from tube_unwrap.body_locator import locate_views
-from tube_unwrap.geometry import CameraCalibration
+from tube_unwrap.geometry import (
+    CameraCalibration, _axial_trend, _recenter_from_ends, _recenter_side_search,
+    _side_boundary, _side_boundary_pass, _texture_activity_map,
+)
 from tube_unwrap.ring_alignment import ProjectionReference
 from tube_unwrap.panorama_seam import PanoramaSeam, present_panorama
 from unwrap_output import CLIPPED_FACES_ID, OUTLINE_REVIEW_ID, OUTLINE_REVIEW_MESSAGE, OutputSizes
@@ -176,7 +179,9 @@ def _reconcile_vertical_bounds(
         t_hi = min(top_max, int(round(bottom - target_span)) + margin + 1)
         if t_hi > t_lo and -step[bottom] >= min_bot_step:
             best_t = t_lo + int(np.argmax(step[t_lo:t_hi]))
-            if step[best_t] >= min_top_step and bottom - best_t >= max(128, int(height * 0.3)):
+            if (step[best_t] >= min_top_step
+                    and abs((bottom - best_t) - target_span) <= tolerance
+                    and bottom - best_t >= max(128, int(height * 0.3))):
                 candidates.append((float(step[best_t] - step[bottom]), best_t, bottom))
 
         # Hypothesis B: top is correct, refine bottom around top + target_span.
@@ -184,8 +189,27 @@ def _reconcile_vertical_bounds(
         b_hi = min(bot_max, int(round(top + target_span)) + margin + 1)
         if b_hi > b_lo and step[top] >= min_top_step:
             best_b = b_lo + int(np.argmax(-step[b_lo:b_hi]))
-            if -step[best_b] >= min_bot_step and best_b - top >= max(128, int(height * 0.3)):
+            if (-step[best_b] >= min_bot_step
+                    and abs((best_b - top) - target_span) <= tolerance
+                    and best_b - top >= max(128, int(height * 0.3))):
                 candidates.append((float(step[top] - step[best_b]), top, best_b))
+
+        # Hypothesis C: both ends locked onto interior notches/marks; search jointly at target_span.
+        if not candidates:
+            peer_top = int(round(float(np.median([bounds[k][0] for k in inlier_indices]))))
+            span_int = int(round(target_span))
+            pt_lo = max(top_min, peer_top - margin, bot_min - span_int)
+            pt_hi = min(top_max, peer_top + margin + 1, bot_max - span_int)
+            if pt_hi > pt_lo and span_int >= max(128, int(height * 0.3)):
+                ts = np.arange(pt_lo, pt_hi)
+                bs = ts + span_int
+                valid = (step[ts] >= min_top_step) & (-step[bs] >= min_bot_step)
+                if np.any(valid):
+                    v_ts = ts[valid]
+                    v_bs = bs[valid]
+                    scores = step[v_ts] - step[v_bs]
+                    best_i = int(np.argmax(scores))
+                    candidates.append((float(scores[best_i]), int(v_ts[best_i]), int(v_bs[best_i])))
 
         if candidates:
             _, new_top, new_bottom = max(candidates, key=lambda item: item[0])
@@ -234,13 +258,275 @@ def _textured_span(band):
     return left, right
 
 
+def _lost_scan_rows_span(frame: np.ndarray, top: int, bottom: int) -> bool:
+    """Detect full-width all-black or all-white dropouts inside [top+1, bottom)."""
+    region = frame[max(0, int(top) + 1):min(len(frame), int(bottom))]
+    if region.shape[0] <= 16:
+        return False
+
+    def has_gap(rows: np.ndarray) -> bool:
+        empty = (rows.max(axis=1) == 0) | (rows.min(axis=1) == 255)
+        positions = np.flatnonzero(np.r_[True, ~empty, True])
+        return bool(np.any(np.diff(positions) > 16))
+
+    return has_gap(region[:, ::32]) and has_gap(region)
+
+
+def _stabilize_flat_sides(
+    left: np.ndarray, right: np.ndarray, rows: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Stabilize flat-face left/right edges against one-sided noise and symmetric corner bevel jumps."""
+    widths = right[rows] - left[rows]
+    ref_width = float(np.quantile(widths, 0.75))
+    radius = np.float32(ref_width * 0.5)
+    raw_center = (left[rows] + right[rows]) * np.float32(0.5)
+    tol = max(6.0, 0.03 * ref_width)
+    reliable = np.abs(widths - ref_width) <= tol
+    if reliable.mean() >= 0.35:
+        clean_center = np.interp(rows, rows[reliable], raw_center[reliable]).astype(np.float32)
+    else:
+        clean_center = raw_center
+    prior = _axial_trend(clean_center, 0.5, radius=max(16, len(rows) // 8), full_end_window=True)
+    left_c = left[rows] + radius
+    right_c = right[rows] - radius
+    w_l = 1.0 / (1.0 + ((left_c - prior) * np.float32(0.4)) ** 4)
+    w_r = 1.0 / (1.0 + ((right_c - prior) * np.float32(0.4)) ** 4)
+    w_m = (1.0 / (1.0 + ((raw_center - prior) * np.float32(0.4)) ** 4)) * np.float32(0.5)
+    center = (left_c * w_l + right_c * w_r + raw_center * w_m) / (w_l + w_r + w_m)
+    sigma = min(40, max(2, 2 * round(len(rows) * 0.003)))
+    smooth = cv2.GaussianBlur(center.astype(np.float32)[:, None], (1, 5 * sigma + 1), sigma).ravel()
+    return smooth - radius, smooth + radius, ref_width
+
+
+def _fit_flat_face_sides(
+    frame: np.ndarray, top: int, bottom: int, camera: CameraCalibration,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[CameraCalibration]]]:
+    """Locate left/right side curves of a flat face, tolerating end notches and stepped/jogged ends."""
+    height, width = frame.shape
+    nominal = camera.right - camera.left
+    inset = camera.search_y + 30
+    if bottom - top <= 2 * inset + 256:
+        return None
+    rows = np.arange(top + inset, bottom - inset)
+
+    ec_end: Optional[CameraCalibration] = None
+    try:
+        ec_end = _recenter_from_ends(frame, camera).calibration
+    except ValueError:
+        pass
+
+    def try_seed(
+        sl: float, sr: float, sx: int, *, center_tol: float, act_full: Optional[np.ndarray] = None,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        sw = sr - sl
+        if not 0.40 * nominal <= sw <= 1.35 * nominal:
+            return None
+        xl, xr = round(sl), round(sr)
+        span = min(int(sx), xl - 4, width - xr - 5)
+        if span < 8:
+            return None
+        sides = []
+        for x_seed, sign in ((xl, 1), (xr, -1)):
+            fitted = None
+            for gain in (1.0, 2.0):
+                try:
+                    fitted = _side_boundary(frame, rows, x_seed, span, sign, edge_gain=gain)
+                    break
+                except ValueError:
+                    continue
+            if fitted is None and act_full is not None:
+                for gain in (1.0, 2.0, 4.0):
+                    try:
+                        fitted, _, _ = _side_boundary_pass(
+                            act_full, rows, x_seed, span, sign, sign, edge_gain=gain,
+                        )
+                        break
+                    except ValueError:
+                        continue
+            if fitted is None:
+                return None
+            sides.append(fitted)
+        left, right = sides
+        widths = right[rows] - left[rows]
+        med_w = float(np.median(widths))
+        if not 0.40 * nominal <= med_w <= 1.35 * nominal:
+            return None
+        if ec_end is not None:
+            end_w = ec_end.right - ec_end.left
+            if not 0.78 * end_w <= med_w <= 1.22 * end_w:
+                return None
+        if abs(float(np.median((left[rows] + right[rows]) * 0.5)) - 0.5 * (sl + sr)) > center_tol * med_w:
+            return None
+        if float(np.mean((0.80 * med_w <= widths) & (widths <= 1.20 * med_w))) < 0.85:
+            return None
+        return left, right
+
+    # 1) Fast path: end footprint (straight square/rectangular faces).
+    if ec_end is not None:
+        end_w = ec_end.right - ec_end.left
+        hit = try_seed(ec_end.left, ec_end.right, min(ec_end.search_x, max(8, round(end_w) // 4)), center_tol=0.15)
+        if hit is not None:
+            return hit[0], hit[1], rows, ec_end
+
+    # 2) Moving-texture span on interior rows: handles stepped/jogged ends and bright-on-bright ends.
+    row_step = 4 if height >= 2048 else 1
+    act_small = _texture_activity_map(frame, row_step=row_step)
+    r0_s = max(0, (top + inset) // row_step)
+    r1_s = min(act_small.shape[0], (bottom - inset) // row_step)
+    if r1_s - r0_s >= 16:
+        prof = np.median(act_small[r0_s:r1_s], axis=0)
+        edge_w = max(16, min(width // 7, width // 3))
+        bg_floor = float(np.median(np.r_[prof[:edge_w], prof[-edge_w:]]))
+        peak = float(np.percentile(prof, 95))
+        if peak - bg_floor >= 0.04 and peak >= 2.2 * max(bg_floor, 0.01):
+            thr = bg_floor + max(0.035, 0.25 * (peak - bg_floor))
+            mask = (prof > thr).astype(np.uint8)
+            mask = cv2.morphologyEx(mask[None, :], cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 21), np.uint8)).ravel()
+            cols = np.flatnonzero(mask)
+            if cols.size:
+                runs = np.split(cols, np.flatnonzero(np.diff(cols) != 1) + 1)
+                cands = [(float(prof[r].sum()), int(r[0]), int(r[-1])) for r in runs if r.size >= 36]
+                if cands:
+                    cands.sort(reverse=True)
+                    _, txl, txr = cands[0]
+                    tex_w = float(txr - txl)
+                    if 0.40 * nominal <= tex_w <= 1.35 * nominal:
+                        scale = 200.0 / max(peak - bg_floor, 1e-4)
+                        act_u8 = np.clip((act_small - bg_floor) * scale, 0.0, 255.0).astype(np.uint8)
+                        act_full = (
+                            cv2.resize(act_u8, (width, height), interpolation=cv2.INTER_LINEAR)
+                            if row_step > 1 else act_u8
+                        )
+                        span_t = min(
+                            max(camera.search_x, 80),
+                            max(48, round(0.28 * tex_w)),
+                            txl - 4,
+                            width - txr - 5,
+                            max(8, int(tex_w) // 2),
+                        )
+                        hit = try_seed(float(txl), float(txr), int(span_t), center_tol=0.25, act_full=act_full)
+                        if hit is not None:
+                            return hit[0], hit[1], rows, ec_end
+
+    # 3) Wide-window search from end footprint (low-texture jogged faces).
+    if ec_end is not None:
+        end_w = ec_end.right - ec_end.left
+        wide_sx = min(
+            max(camera.search_x, 90),
+            round(ec_end.left) - 4,
+            width - round(ec_end.right) - 5,
+            max(8, round(end_w) // 2),
+        )
+        if wide_sx > ec_end.search_x:
+            hit = try_seed(ec_end.left, ec_end.right, int(wide_sx), center_tol=0.25)
+            if hit is not None:
+                return hit[0], hit[1], rows, ec_end
+
+    # 4) Interior gradient side-search fallback (e.g. giant dual end notches).
+    for gain in (1.0, 2.0):
+        try:
+            ec_side = _recenter_side_search(frame, camera, edge_gain=gain)
+        except ValueError:
+            continue
+        side_w = ec_side.right - ec_side.left
+        hit = try_seed(ec_side.left, ec_side.right, min(ec_side.search_x, max(8, round(side_w) // 4)), center_tol=0.20)
+        if hit is not None:
+            return hit[0], hit[1], rows, ec_end
+    return None
+
+
+def _has_duplicate_faces(image: np.ndarray) -> bool:
+    """Reject duplicate camera feeds stitched into distinct face quadrants."""
+    width = image.shape[1]
+    thumbs = [
+        cv2.resize(
+            image[:, (i * width) // 4:((i + 1) * width) // 4],
+            (64, 256),
+            interpolation=cv2.INTER_AREA,
+        ).astype(np.float32)
+        for i in range(4)
+    ]
+    for i in range(4):
+        a = thumbs[i]
+        a_zero = a - float(a.mean())
+        a_norm = float(np.linalg.norm(a_zero))
+        for j in range(i + 1, 4):
+            b = thumbs[j]
+            if float(np.mean(np.abs(a - b))) < 3.0:
+                return True
+            b_zero = b - float(b.mean())
+            b_norm = float(np.linalg.norm(b_zero))
+            if a_norm > 1e-3 and b_norm > 1e-3:
+                if float(np.sum(a_zero * b_zero)) / (a_norm * b_norm) > 0.995:
+                    return True
+    return False
+
+
+def _complete_flat_faces(raw_frames, frames, bounds, recipe):
+    """Rectify four complete flat faces (e.g. square/rectangular tubes), tolerating end notches and jogged ends."""
+    heights = [len(frame) for frame in raw_frames]
+    if max(heights) - min(heights) >= 128:
+        return None
+    spans = []
+    profiles = []
+    for frame, (top, bottom), camera in zip(raw_frames, bounds, recipe.cameras):
+        if top < 60 or bottom + 40 >= len(frame) or bottom - top < max(512, int(0.30 * len(frame))):
+            return None
+        if _lost_scan_rows_span(frame, top, bottom):
+            return None
+        fitted = _fit_flat_face_sides(frame, top, bottom, camera)
+        if fitted is None:
+            return None
+        left, right, rows, ec_end = fitted
+        ls, rs, ref_w = _stabilize_flat_sides(left, right, rows)
+        if ls.min() < 4 or rs.max() > frame.shape[1] - 5:
+            return None
+        if max(float(np.ptp(ls)), float(np.ptp(rs))) > 0.45 * ref_w:
+            return None
+        if ec_end is not None:
+            hx0, hx1 = max(0, round(ec_end.left)), min(frame.shape[1], round(ec_end.right))
+            tx0, tx1 = hx0, hx1
+        else:
+            hx0, hx1 = max(0, round(float(ls[0]))), min(frame.shape[1], round(float(rs[0])))
+            tx0, tx1 = max(0, round(float(ls[-1]))), min(frame.shape[1], round(float(rs[-1])))
+        if hx1 - hx0 < 36 or tx1 - tx0 < 36:
+            return None
+        head_diff = np.abs(
+            frame[top + 20:top + 55, hx0:hx1].mean(axis=0) - frame[top - 55:top - 20, hx0:hx1].mean(axis=0)
+        )
+        tail_diff = np.abs(
+            frame[bottom - 50:bottom - 15, tx0:tx1].mean(axis=0) - frame[bottom + 10:bottom + 50, tx0:tx1].mean(axis=0)
+        )
+        if (float(np.mean(head_diff > 12)) < 0.22 or float(head_diff.max()) < 24.0
+                or float(np.mean(tail_diff > 12)) < 0.22 or float(tail_diff.max()) < 24.0):
+            return None
+        step = max(1, len(rows) // 128)
+        idx = np.unique(np.r_[np.arange(0, len(rows), step), len(rows) - 1])
+        spans.append((float(np.median(ls)), float(np.median(rs)), top, bottom))
+        profiles.append((rows[idx].astype(np.float32), ls[idx], rs[idx]))
+    lengths = [b - t for _, _, t, b in spans]
+    if np.ptp(lengths) > 0.05 * np.median(lengths):
+        return None
+    face_widths = [r - l for l, r, _, _ in spans]
+    if max(face_widths) / max(min(face_widths), 1.0) > 2.5:
+        return None
+    trim = min(float(recipe.trim_px), 0.05 * float(min(lengths)))
+    image, face_bounds = _render_faces(frames, recipe, spans, profiles, trim=trim)
+    if _has_duplicate_faces(image):
+        return None
+    return image, face_bounds
+
+
 def _flat_faces(raw_frames, frames, bounds, recipe, *, clipped):
     """Rectify four distinct faces independently, without cylindrical blending."""
+    if not clipped:
+        return _complete_flat_faces(raw_frames, frames, bounds, recipe)
     spans = []
     profiles = []
     for frame, (top, bottom), camera in zip(raw_frames, bounds, recipe.cameras):
         nominal = camera.right - camera.left
-        end = len(frame) if clipped else bottom
+        end = len(frame)
         if top < 60 or end - top < 512:
             return None
         # Require an actual leading edge across the whole face, not a scratch.
@@ -248,13 +534,7 @@ def _flat_faces(raw_frames, frames, bounds, recipe, *, clipped):
         head = np.flatnonzero(step > 16)
         if not .60 * nominal <= head.size <= 1.35 * nominal:
             return None
-        if not clipped:
-            if bottom + 20 >= len(frame):
-                return None
-            tail = frame[bottom - 50:bottom - 15].mean(axis=0) - frame[bottom + 10:bottom + 50].mean(axis=0)
-            if np.count_nonzero(tail > 12) < .55 * nominal:
-                return None
-        rows = np.linspace(top + 120, end - (48 if clipped else 100), 17).astype(int)
+        rows = np.linspace(top + 120, end - 48, 17).astype(int)
         samples = []
         for row in rows:
             span = _textured_span(frame[row - 48:row + 48])
@@ -318,14 +598,14 @@ def _outline_review(raw_frames, frames, recipe):
     return _render_faces(frames, recipe, spans, profiles)
 
 
-def _render_faces(frames, recipe, spans, profiles):
+def _render_faces(frames, recipe, spans, profiles, *, trim=0.0):
     faces = []
     # The physical order follows the reversed ring on the acquisition rig.
     for index, slot in enumerate((0, 3, 2, 1)):
         _, _, top, end = spans[slot]
         ys, left, right = profiles[slot]
         width = (index + 1) * recipe.width // 4 - index * recipe.width // 4
-        rows = np.linspace(top, end - 1, recipe.height, dtype=np.float32)
+        rows = np.linspace(top + trim, end - 1 - trim, recipe.height, dtype=np.float32)
         x0 = np.interp(rows, ys, left) + 2
         x1 = np.interp(rows, ys, right) - 3
         map_x = np.linspace(x0, x1, width, axis=1, dtype=np.float32)
@@ -506,6 +786,7 @@ class TubeUnwrapBridge:
             # With all four tails still in view at the frame boundary, a weld
             # can win the end search and silently crop part of the tube.
             faces = _flat_faces(raw_arrays, arrays, bounds_list, recipe, clipped=True) if clipped else None
+            clipped_faces = faces is not None
             # Texture in the last rows alone need not indicate a clipped pipe.
             # A confirmed clipped-face result must still take the review path.
             if clipped and faces is None and self.locator != "classic":
@@ -519,12 +800,18 @@ class TubeUnwrapBridge:
                     localization_executor=self.localization_executor,
                     localization_frames=loc_frames,
                 )
-                # Only an unlocated body may be an independent flat-face capture.
-                # Never convert rejected optical evidence into a new geometry.
+                # Only an unlocated body or a non-reference tube without cylindrical
+                # overlap may be an independent flat-face capture. Never convert
+                # rejected optical evidence into a new geometry.
                 if result.status == UnwrapStatus.REVIEW and not result.allow_face_fallback:
                     return self._finish(result, recipe, shapes, detail, started_all)
-                if result.status == UnwrapStatus.REVIEW and not clipped:
-                    faces = _flat_faces(raw_arrays, arrays, bounds_list, recipe, clipped=False)
+                if result.status == UnwrapStatus.REVIEW:
+                    render_frames = (
+                        raw_arrays
+                        if self.projection_reference is not None and self.projection_reference.raw_surface
+                        else arrays
+                    )
+                    faces = _flat_faces(raw_arrays, render_frames, bounds_list, recipe, clipped=False)
             if faces is None and result.status == UnwrapStatus.REVIEW:
                 review = _outline_review(raw_arrays, arrays, recipe)
                 if review is not None:
@@ -538,10 +825,10 @@ class TubeUnwrapBridge:
                 image, face_bounds = faces
                 return BridgeResult(
                     status=UnwrapStatus.OK.value, image=image, bounds=face_bounds, input_shapes=tuple(shapes),
-                    message="管尾未拍全，四面局部展开仅供复核" if clipped else "四面平面展开",
+                    message="管尾未拍全，四面局部展开仅供复核" if clipped_faces else "四面平面展开",
                     elapsed_ms=(perf_counter() - started) * 1000, hole_count=0,
                     panorama_seam=PanoramaSeam(0, "fixed", None, None),
-                    phase_calibration_id=CLIPPED_FACES_ID if clipped else "flat-faces-v1",
+                    phase_calibration_id=CLIPPED_FACES_ID if clipped_faces else "flat-faces-v1",
                 )
         except Exception as exc:
             return BridgeResult(

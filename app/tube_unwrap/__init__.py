@@ -21,7 +21,9 @@ from .geometry import (
 )
 from .hole_blending import blend_holes
 from .holes import Hole, HoleSettings, find_hole_groups, find_holes
-from .ring_alignment import AUTO_RING_CALIBRATION_ID, ProjectionReference, estimate_ring_alignment
+from .ring_alignment import (
+    AUTO_RING_CALIBRATION_ID, ProjectionReference, estimate_ring_alignment, has_cylindrical_pair_overlap,
+)
 
 
 class UnwrapStatus(str, Enum):
@@ -362,10 +364,6 @@ class TubeUnwrapper:
         aligned = estimate_ring_alignment(
             gray, geometries, cameras, r.cameras, ref_w, r.trim_px, r.max_view_deg,
         )
-        # A weak overlap must never silently resurrect a reversed legacy recipe.
-        phases = aligned.phases if aligned is not None else tuple(c.phase for c in cameras)
-        if reference is not None and not reference.same_order(phases):
-            return failure(UnwrapStatus.REVIEW, "四路环向顺序与工位标定不符，无法确认拼接，请复核原图")
         # The contour and overlap thresholds are calibrated on contrast-adjusted
         # frames. Sample the panorama from the original pixels only for a verified
         # optical reference that requests it. Other pipe families keep their LUT.
@@ -373,6 +371,23 @@ class TubeUnwrapper:
         projection_info = None
         needs_reference = (reference is not None and reference.raw_surface
                            and reference.expects_reference(geometries))
+        # A weak overlap must never silently resurrect a reversed legacy recipe.
+        phases = aligned.phases if aligned is not None else tuple(c.phase for c in cameras)
+        if reference is not None and not reference.same_order(phases):
+            # A four-sided flat/square tube does not match the calibrated round-tube
+            # diameters and has no cylindrical flank overlap between orthogonal faces.
+            # Keep rejecting it for cylindrical unwrapping, but allow flat-face fallback.
+            allow_flat = (
+                aligned is None
+                and not needs_reference
+                and not has_cylindrical_pair_overlap(
+                    gray, geometries, cameras, r.cameras, ref_w, r.trim_px, r.max_view_deg,
+                )
+            )
+            return replace(
+                failure(UnwrapStatus.REVIEW, "四路环向顺序与工位标定不符，无法确认拼接，请复核原图"),
+                allow_face_fallback=allow_flat,
+            )
         if needs_reference and aligned is None:
             return failure(UnwrapStatus.REVIEW, "管径符合工位参考，但未确认四路重叠，请检查标定和原图")
         if aligned is not None:

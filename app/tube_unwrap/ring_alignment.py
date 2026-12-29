@@ -271,7 +271,7 @@ def _subbin_refine(curves: Sequence[np.ndarray], d_mags: Sequence[int], d_lo: in
     return sub
 
 
-def estimate_ring_alignment(
+def _ring_overlap_setup(
     frames: Sequence[np.ndarray],
     geometries: Sequence[BodyGeometry],
     cameras: Sequence[CameraCalibration],
@@ -279,12 +279,8 @@ def estimate_ring_alignment(
     ref_width: int,
     trim_px: float,
     max_view_deg: float,
-) -> RingAlignment | None:
-    """Estimate circumferential camera order, relative phases, and perspective from seam overlaps.
-
-    Returns None when wall texture in overlap regions is too weak to establish alignment
-    (for example, uniform synthetic test frames) or when the current calibration already agrees.
-    """
+):
+    """Build downsampled cylindrical overlap strip features and search bounds for four views."""
     if len(frames) != 4 or ref_width < 64:
         return None
     min_span = min(body.bottom - body.top - 2.0 * trim_px for body in geometries)
@@ -341,6 +337,54 @@ def estimate_ring_alignment(
         pair = _pair_ncc_curves(feats0[i], feats0[(i + 1) % 4], d_lo, d_hi, (1, -1))
         pos0.append(pair[1])
         neg0.append(pair[-1])
+
+    return w_small, scale_to_ref, d_lo, d_hi, base_k, max_k, k_init, build_features, pos0, neg0
+
+
+def has_cylindrical_pair_overlap(
+    frames: Sequence[np.ndarray],
+    geometries: Sequence[BodyGeometry],
+    cameras: Sequence[CameraCalibration],
+    nominal_cameras: Sequence[CameraCalibration],
+    ref_width: int,
+    trim_px: float,
+    max_view_deg: float,
+) -> bool:
+    """Return True if at least two adjacent camera pairs show genuine cylindrical flank overlap.
+
+    Any permutation or single-camera duplication of a four-camera round-tube ring preserves
+    at least two genuinely overlapping adjacent pairs, whereas a square/rectangular tube has
+    zero overlapping pairs (or at most one when cutouts straddle a single shared corner).
+    """
+    setup = _ring_overlap_setup(frames, geometries, cameras, nominal_cameras, ref_width, trim_px, max_view_deg)
+    if setup is None:
+        return False
+    _, _, _, _, _, _, _, _, pos0, neg0 = setup
+    overlapping_pairs = sum(
+        max(float(p.max()), float(n.max())) >= _MIN_PAIR_CORRELATION
+        for p, n in zip(pos0, neg0, strict=True)
+    )
+    return overlapping_pairs >= 2
+
+
+def estimate_ring_alignment(
+    frames: Sequence[np.ndarray],
+    geometries: Sequence[BodyGeometry],
+    cameras: Sequence[CameraCalibration],
+    nominal_cameras: Sequence[CameraCalibration],
+    ref_width: int,
+    trim_px: float,
+    max_view_deg: float,
+) -> RingAlignment | None:
+    """Estimate circumferential camera order, relative phases, and perspective from seam overlaps.
+
+    Returns None when wall texture in overlap regions is too weak to establish alignment
+    (for example, uniform synthetic test frames) or when the current calibration already agrees.
+    """
+    setup = _ring_overlap_setup(frames, geometries, cameras, nominal_cameras, ref_width, trim_px, max_view_deg)
+    if setup is None:
+        return None
+    w_small, scale_to_ref, d_lo, d_hi, base_k, max_k, k_init, build_features, pos0, neg0 = setup
 
     s_pos, d_pos = _ring_dp_max(pos0, d_lo, w_small)
     s_neg, d_neg = _ring_dp_max(neg0, d_lo, w_small)
