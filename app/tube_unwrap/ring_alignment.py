@@ -81,6 +81,32 @@ class ProjectionReference:
         deviation = np.abs(widths / median - 1)
         return bool(np.mean(deviation > .025) > .07 or np.mean(deviation > .06) > .01)
 
+    def accepts_texture(self, body: BodyGeometry, original: BodyGeometry, index: int) -> bool:
+        """Keep independent edge measurements, including a short overlit tip."""
+        widths = (body.right - body.left)[round(body.top) + 105:round(body.bottom) - 105]
+        if widths.size < 256 or not np.isfinite(widths).all():
+            return False
+        diameter = self.diameters[index]
+        if abs(float(np.median(widths)) / diameter - 1) > .025:
+            return False
+        if not self.unstable_sides(body, index):
+            return True
+        # A weak tip is different from a flank jumping onto a weld part-way
+        # through the scan. Still require the full reference checks in apply().
+        margin = int(.03 * widths.size)
+        previous = (original.right - original.left)[round(original.top) + 105:round(original.bottom) - 105]
+        invalid = np.abs(widths / diameter - 1) > .06
+        # Don't switch between two imperfect tip fits when the original already
+        # meets the reference coverage requirement. That causes lighting jitter.
+        return bool(not invalid[margin:-margin].any()
+                    and np.mean(np.abs(previous / diameter - 1) <= .06) < .93)
+
+    def expects_reference(self, bodies: Sequence[BodyGeometry]) -> bool:
+        """One failed flank must not switch a calibrated tube to the legacy LUT."""
+        ratios = [float(np.median((b.right - b.left)[round(b.top):round(b.bottom)])) / d
+                  for b, d in zip(bodies, self.diameters, strict=True)]
+        return sum(abs(ratio - 1) <= .10 for ratio in ratios) >= 3
+
     def apply(self, ring: RingAlignment, bodies: Sequence[BodyGeometry], ref_width: int,
               sensor_widths: Sequence[int]) -> tuple[tuple[BodyGeometry, ...], RingAlignment, list[float]] | None:
         """Use a fixed optical grid only when independent per-capture evidence agrees.

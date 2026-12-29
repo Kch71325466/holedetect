@@ -18,9 +18,10 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -40,6 +41,7 @@ VERDICT_CATEGORY_DIRS = (
     ("fail", "不通过"),
 )
 _STATUS_TO_CATEGORY_DIR = dict(VERDICT_CATEGORY_DIRS)
+TRAINING_DIR = "训练样本"
 # Read old category trees in place. New archives use the two verdict directories.
 _CATEGORY_DIR_NAMES = frozenset(_STATUS_TO_CATEGORY_DIR.values()) | {"模板未匹配", "待复核", "检测失败"}
 _DEFECT_LABELS = (
@@ -63,8 +65,8 @@ _WIN_RESERVED_NAMES = frozenset(
 DEFAULT_CLASSIFIED_STORAGE = {
     "enabled": True,
     "mode": "status",
-    "group_by_date": False,
-    "group_by_template": False,
+    "group_by_date": True,
+    "group_by_template": True,
 }
 
 
@@ -617,6 +619,24 @@ def _sanitize_folder_segment(text: str, *, fallback: str = "未命名模板", ma
     return cleaned or fallback
 
 
+def ensure_training_dirs(archive_root: Path) -> Path:
+    """Create the operator review folders on the selected capture disk."""
+    root = Path(archive_root).resolve()
+    samples = root / TRAINING_DIR
+    for directory in (samples, *(samples / label for _, label in VERDICT_CATEGORY_DIRS)):
+        if directory.is_symlink() or directory.resolve() != directory:
+            raise ValueError(f"训练样本目录不能使用链接：{directory}")
+        directory.mkdir(parents=True, exist_ok=True)
+    return samples
+
+
+def training_sample_label(archive_root: Path, folder_name: str) -> str:
+    for _, label in VERDICT_CATEGORY_DIRS:
+        if (archive_root / TRAINING_DIR / label / folder_name / "review.json").is_file():
+            return label
+    return ""
+
+
 def _is_leaf_capture_dir(path: Path) -> bool:
     return (path / "inspection.json").is_file() or (path / "capture.json").is_file()
 
@@ -678,6 +698,8 @@ def iter_managed_batch_dirs(archive_root: Path, *, require_inspection: bool = Tr
                 walk_template(child)
 
     for entry in _scandir_real_dirs(root):
+        if entry.name == TRAINING_DIR:
+            continue  # Copies are not new production batches, even after the original is deleted.
         if _matches_batch_dir(entry, require_inspection):
             found.append(entry)
         elif _is_leaf_capture_dir(entry):
@@ -744,7 +766,10 @@ def category_subparts_for_result(result: dict, storage_cfg: dict, *, folder: Pat
 
     if cfg["group_by_template"]:
         tpl_name = str(normalized.get("template_name") or "").strip()
-        parts.append(_sanitize_folder_segment(tpl_name, fallback="未命名模板"))
+        template_dir = _sanitize_folder_segment(tpl_name, fallback="未命名模板")
+        if not parts and template_dir == TRAINING_DIR:
+            template_dir = f"模板_{template_dir}"
+        parts.append(template_dir)
 
     status_dir = _STATUS_TO_CATEGORY_DIR[status]
     parts.append(status_dir)
@@ -773,7 +798,7 @@ def _resolve_history_dir(archive_root: Path, folder_name: str, *, cached_path: P
     if (
         not isinstance(folder_name, str)
         or not folder_name
-        or folder_name in (".", "..")
+        or folder_name in (".", "..", TRAINING_DIR)
         or "/" in folder_name
         or "\\" in folder_name
         or "\x00" in folder_name
@@ -923,7 +948,8 @@ class PipeInspection:
         self._history_lock = threading.Lock()
         self._history_cache: OrderedDict[str, tuple[tuple[int, int, int, bool], dict]] = OrderedDict()
         self._folder_path_index: OrderedDict[str, Path] = OrderedDict()
-        self._archive_move_lock = threading.Lock()
+        self._archive_move_lock = threading.Condition()
+        self._training_copies: set[Path] = set()
         self.on_result_ready = None
         # This virtual template has no image, fixed dimensions or phase calibration.
         self._templates = {DEBUG_TEMPLATE_ID: {
@@ -1071,6 +1097,9 @@ class PipeInspection:
         src = Path(folder)
         category_rel = "/".join(subparts)
         with self._archive_move_lock:
+            if self._training_copies:
+                source = src.resolve()
+                self._archive_move_lock.wait_for(lambda: source not in self._training_copies)
             if not src.is_dir() or src.is_symlink():
                 return src, ""
             target_parent = root.joinpath(*subparts)
@@ -1727,6 +1756,7 @@ class PipeInspection:
             "complete": complete,
             "image_url": f"/api/inspection/history/{quote(folder.name, safe='')}/image.png" if has_image else "",
             "template_exists": template_exists,
+            "training_label": training_sample_label(archive_root, folder.name),
             "result": data,
         }
 
@@ -1751,6 +1781,75 @@ class PipeInspection:
                 pass
         return image_path.read_bytes(), meta
 
+    @contextmanager
+    def _training_source(self, root: Path, folder_name: str):
+        # Pin only this batch. A slow training disk must not block the next archive.
+        with self._archive_move_lock:
+            folder = self._resolve_folder(root, folder_name)
+            if folder in self._training_copies:
+                raise RuntimeError("正在保存该批次的训练样本，请勿重复操作")
+            self._training_copies.add(folder)
+        try:
+            yield folder
+        finally:
+            with self._archive_move_lock:
+                self._training_copies.remove(folder)
+                self._archive_move_lock.notify_all()
+
+    def save_training_sample(
+        self, archive_root: Path, folder_name: str, verdict: str, *, captured_at: str = "",
+    ) -> dict:
+        """Publish a separate, human-labelled copy without changing the inspection archive."""
+        if not isinstance(verdict, str) or verdict not in _STATUS_TO_CATEGORY_DIR:
+            raise ValueError("请选择人工审核结果：通过或不通过")
+        root = Path(archive_root).resolve()
+        with self._training_source(root, folder_name) as folder:
+            if (folder / "capture.json").is_symlink():
+                raise ValueError("采集信息不能使用符号链接")
+            capture = _read_capture_meta(folder)
+            pipe_id = str(capture.get("pipe_id") or folder.name)
+            if not capture or not capture.get("complete") or pipe_id.startswith("incomplete_"):
+                raise RuntimeError("该批次采集不完整或仍在保存，请核对采集记录")
+            if captured_at and capture.get("captured_at") != captured_at:
+                raise RuntimeError("采集时间与当前记录不一致，请重新选择批次")
+            with self._condition:
+                if self._results.get(pipe_id, {}).get("status") == "pending":
+                    raise RuntimeError("该批次正在检测，请稍后保存训练样本")
+            label = _STATUS_TO_CATEGORY_DIR[verdict]
+            samples = ensure_training_dirs(root)
+            target = samples / label / folder.name
+            for _, existing_label in VERDICT_CATEGORY_DIRS:
+                existing = samples / existing_label / folder.name
+                if not existing.exists() and not existing.is_symlink():
+                    continue
+                if existing.resolve() != existing or not (existing / "review.json").is_file():
+                    raise RuntimeError(f"训练目录存在同名文件或未完成的样本，请检查：{existing}")
+                if existing_label != label:
+                    raise RuntimeError(f"该批次已按「{existing_label}」保存，请核对已有样本：{existing}")
+                return {"path": str(target), "verdict": verdict, "label": label, "already_saved": True}
+            review = {
+                "pipe_id": pipe_id,
+                "captured_at": capture.get("captured_at"),
+                "source": folder.relative_to(root).as_posix(),
+                "reviewed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "verdict": verdict,
+                "label": label,
+            }
+            with TemporaryDirectory(dir=samples, prefix=".saving-") as tmp:
+                stage = Path(tmp) / "batch"
+                stage.mkdir()
+                files = ["capture.json", "unwrapped.png", "cam_0.png", "cam_90.png", "cam_180.png", "cam_270.png"]
+                if (folder / "inspection.json").is_file():
+                    files.append("inspection.json")
+                for name in files:
+                    source = folder / name
+                    if source.is_symlink() or not source.is_file() or not source.stat().st_size:
+                        raise RuntimeError(f"{name} 缺失或无效，无法保存完整训练样本")
+                    shutil.copy2(source, stage / name)
+                _write_json(stage / "review.json", review)
+                stage.rename(target)
+            return {"path": str(target), "verdict": verdict, "label": label, "already_saved": False}
+
     def delete_history(
         self,
         archive_root: Path,
@@ -1760,6 +1859,8 @@ class PipeInspection:
     ) -> dict:
         with self._archive_move_lock:
             folder = self._resolve_folder(archive_root, folder_name)
+            if folder in self._training_copies:
+                raise RuntimeError("该批次正在保存训练样本，请完成后再删除")
             if folder.is_symlink():
                 raise ValueError("不允许删除符号链接目录")
             insp_path = folder / "inspection.json"

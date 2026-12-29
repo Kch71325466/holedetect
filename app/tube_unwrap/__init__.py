@@ -104,6 +104,7 @@ class UnwrapResult:
     camera_bounds: tuple[tuple[float, float, float, float], ...] = ()
     phase_calibration_id: str | None = None
     projection_info: dict | None = None
+    allow_face_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,19 @@ class _View:
     ratio: np.ndarray
     local_column: np.ndarray
     primary_spans: tuple[tuple[slice, slice], ...]
+
+
+def _lost_scan_rows(frame: np.ndarray, body: BodyGeometry) -> bool:
+    """Detect full-width dropouts inside a tube, never a local highlight."""
+    region = frame[round(body.top) + 1:round(body.bottom)]
+    # Shortlist runs by sampling columns. Confirm on every sensor pixel.
+    def has_gap(rows):
+        empty = (rows.max(axis=1) == 0) | (rows.min(axis=1) == 255)
+        # Sixteen missing lines between two valid positions, including both ends.
+        positions = np.flatnonzero(np.r_[True, ~empty, True])
+        return bool(np.any(np.diff(positions) > 16))
+
+    return has_gap(region[:, ::32]) and has_gap(region)
 
 
 def _primary_spans(columns: np.ndarray, local: np.ndarray) -> tuple[tuple[slice, slice], ...]:
@@ -309,17 +323,18 @@ class TubeUnwrapper:
                 body, camera = locate_body_from_texture(loc_gray[i], r.cameras[i], texture_only=True)
             except ValueError:
                 return original
-            section = slice(round(body.top) + 105, round(body.bottom) - 105)
-            diameter = float(np.median(body.right[section] - body.left[section]))
-            if abs(diameter / reference.diameters[i] - 1) > .025 or reference.unstable_sides(body, i):
+            if not reference.accepts_texture(body, original[0], i):
                 return original
             return body, camera, "texture"
 
         try:
             located = _run_parallel(localization_executor, locate_one, 4)
         except ValueError as exc:
-            return failure(UnwrapStatus.REVIEW, str(exc))
+            return replace(failure(UnwrapStatus.REVIEW, str(exc)), allow_face_fallback=True)
         geometries, cameras, recovered = zip(*located, strict=True)
+        for i, body in enumerate(geometries):
+            if _lost_scan_rows(loc_gray[i], body):
+                return failure(UnwrapStatus.REVIEW, f"cam_{90*i} 管身内连续整行全黑或全白，请检查采集并重拍")
         bg_views = [f"cam_{i * 90}" for i, mode in enumerate(recovered) if mode == "bg"]
         tex_views = [f"cam_{i * 90}" for i, mode in enumerate(recovered) if mode == "texture"]
         parts = []
@@ -356,9 +371,15 @@ class TubeUnwrapper:
         # optical reference that requests it. Other pipe families keep their LUT.
         surface_frames = gray
         projection_info = None
+        needs_reference = (reference is not None and reference.raw_surface
+                           and reference.expects_reference(geometries))
+        if needs_reference and aligned is None:
+            return failure(UnwrapStatus.REVIEW, "管径符合工位参考，但未确认四路重叠，请检查标定和原图")
         if aligned is not None:
             if reference is not None:
                 stabilized = reference.apply(aligned, geometries, ref_w, sensor_widths)
+                if needs_reference and stabilized is None:
+                    return failure(UnwrapStatus.REVIEW, "管径符合工位参考，但相位或轮廓不可靠，请检查标定和原图")
                 projection_info = {
                     "reference": reference.id, "applied": stabilized is not None,
                     "texture_views": tex_views,

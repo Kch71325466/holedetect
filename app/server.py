@@ -453,6 +453,27 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                     "sample_capture": COORDINATOR.sample_capture_state(),
                 })
                 return
+            if path == "/api/inspection/training-samples":
+                state = SERVICE.get_state()
+                if body.get("output_path") != state["output_path"]:
+                    raise RuntimeError("保存目录已更改，请重新选择要审核的采集记录")
+                name = body.get("folder_name")
+                stamp = body.get("captured_at")
+                if not isinstance(stamp, str) or not stamp:
+                    raise ValueError("请先选择要审核的采集记录")
+                if name == state["save_pipe_id"] and state["save_phase"] != "completed":
+                    raise RuntimeError("该批次尚未完成归档，请等待原图保存完成后重试")
+                for item in reversed(state["capture_history"]):
+                    if item.get("文件夹") == name and item.get("采集时间") == stamp:
+                        if item.get("保存状态") != "completed" or item.get("归档失败"):
+                            raise RuntimeError("该批次尚未完成归档，请核对采集记录")
+                        name = Path(item["文件夹路径"]).name
+                        break
+                sample = INSPECTION.save_training_sample(
+                    Path(state["output_path"]), name, body.get("verdict"), captured_at=stamp,
+                )
+                self.send_json({"ok": True, **sample})
+                return
             if path == "/api/inspection/history/open-folder":
                 folder_name = body.get("folder_name") or body.get("pipe_id") or ""
                 folder = INSPECTION.resolve_history_folder(SERVICE.output_dir(create=False), folder_name)

@@ -17,11 +17,25 @@ class FusionReplay(unittest.TestCase):
         projection = info['body_localization']['projection']
         self.assertTrue(projection['applied'])
         self.assertTrue(projection['raw_surface'])
+        self.assertEqual(info['panorama_seam']['crossing_candidates'], 0)
+        self.assertIn(info['panorama_seam']['status'], ('kept', 'shifted'))
         self.assertEqual(result['hole_count'], 6)
         self.assertEqual(result['status'], 'pass')
         published = cv2.imdecode(np.fromfile(folder / 'unwrapped.png', np.uint8), 0)
         cut = info['panorama_seam']['cut_x']
         return np.roll(published, cut, axis=1), result, cut
+
+    def test_all_acquisitions_use_raw_surface(self):
+        keys = ('155905_252', '155946_401', '155950_525', '155954_207', '160243_896',
+                '160407_388', '160412_065', '160416_747', '160423_990', '160428_212', '160434_106')
+        for key in keys:
+            with self.subTest(pipe=key):
+                image, result, _ = self.replay(key)
+                head = image[20:280, 210:380]
+                self.assertLess(np.mean(head == 255), .95)
+                self.assertGreater(np.std(head), 2)
+                self.assertEqual(result['template_name'], '1228')
+                self.assertLessEqual(max(f['position_diff_pct'] for f in result['findings']), .5)
 
     def test_weld_edge_stability(self):
         image, _, _ = self.replay('160434_106')

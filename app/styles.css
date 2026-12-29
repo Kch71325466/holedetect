@@ -1570,6 +1570,60 @@ select:disabled {
   border-color: rgba(104, 227, 194, 0.38);
 }
 
+.unwrapped-actions .training-save-btn,
+#pipeTrainingBtn,
+.training-actions [data-verdict="pass"] {
+  color: var(--accent-strong);
+  border-color: rgba(104, 227, 194, 0.4);
+  background: var(--accent-dim);
+  font: 600 12px var(--sans);
+}
+
+#pipeTrainingBtn { width: 100%; margin-top: 10px; }
+.training-save-btn[data-saved] { opacity: 1; cursor: default; }
+
+.training-review {
+  width: 460px;
+  padding: 22px 24px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.training-review::backdrop { background: rgba(1, 7, 11, 0.72); }
+.training-review h2 { margin: 0; font-size: 17px; }
+.training-review p { margin: 8px 0 16px; color: #aec2c9; line-height: 1.6; }
+.training-review dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px 16px;
+  padding: 14px;
+  margin: 0 0 20px;
+  border-radius: 6px;
+  background: var(--bg);
+  line-height: 1.5;
+}
+.training-review dt { color: #91aab2; }
+.training-review dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.training-actions { display: flex; gap: 10px; }
+.training-actions button {
+  min-height: 38px;
+  padding: 6px 16px;
+  border-radius: 6px;
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+.training-actions [data-verdict] { flex: 1; font: 600 13px var(--sans); }
+.training-actions [data-verdict="fail"] {
+  color: #ffabb2;
+  background: rgba(255, 107, 120, 0.09);
+  border-color: rgba(255, 107, 120, 0.38);
+}
+.training-actions button:enabled:hover { border-color: currentColor; }
+
 .unwrapped-scroll {
   position: relative;
   flex: 1 1 auto;

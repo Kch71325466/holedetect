@@ -29,8 +29,21 @@ desktop.ini
 *.log
 *.rtcache
 
-# Field captures and inspection archives
+# 采集图像、检测历史及人工审核训练样本
 /app/captures/
 
 # Temporary calibration/audit evidence
 /_audit_20261228/
+
+# Local analysis workspaces, deployment backups and generated caches
+/.codegraph/
+/Ultralytics/
+/_binary_inspection_*/
+/_body_integration_*/
+/_compare_alignment/
+/_fusion_guard/
+/_fusion_review/
+/_repeatability_*/
+/_review_*/
+/_timing_*/
+/SteelDeploy_*.zip

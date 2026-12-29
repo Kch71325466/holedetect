@@ -519,6 +519,10 @@ class TubeUnwrapBridge:
                     localization_executor=self.localization_executor,
                     localization_frames=loc_frames,
                 )
+                # Only an unlocated body may be an independent flat-face capture.
+                # Never convert rejected optical evidence into a new geometry.
+                if result.status == UnwrapStatus.REVIEW and not result.allow_face_fallback:
+                    return self._finish(result, recipe, shapes, detail, started_all)
                 if result.status == UnwrapStatus.REVIEW and not clipped:
                     faces = _flat_faces(raw_arrays, arrays, bounds_list, recipe, clipped=False)
             if faces is None and result.status == UnwrapStatus.REVIEW:

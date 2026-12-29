@@ -56,7 +56,7 @@ def main():
             dst=out/key
             dst.mkdir(exist_ok=True)
             image=np.ascontiguousarray(result.image)
-            info={'pipe_id':key,'width':1152,'height':7500,'panorama_seam':{'cut_x':result.panorama_seam.cut_x},
+            info={'pipe_id':key,'width':1152,'height':7500,'panorama_seam':vars(result.panorama_seam),
                   'phase_calibration_id':result.phase_calibration_id,'body_localization':result.body_localization}
             assert inspection.submit(None,info,dst,image=image)
             verdict=inspection.wait_result(key, timeout=200)

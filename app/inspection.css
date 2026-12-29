@@ -978,6 +978,27 @@
   height: auto;
 }
 
+#compareAlignmentStatus {
+  flex: none;
+  font-size: 12px;
+  color: #a0b8bf;
+  white-space: nowrap;
+}
+
+#compareAlignmentStatus[data-aligned="true"] {
+  color: var(--accent);
+}
+
+#pipeImageStack.compare-aligned img {
+  display: none;
+}
+
+#pipeAlignedSurface {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
 #templateImage.flipped-view {
   transform: rotate(180deg);
 }

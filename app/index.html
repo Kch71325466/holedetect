@@ -130,6 +130,7 @@
                 <button type="button" id="unwrappedZoomOutBtn" title="缩小">−</button>
                 <button type="button" id="unwrappedFitBtn">适应宽度</button>
                 <button type="button" id="unwrappedZoomInBtn" title="放大">＋</button>
+                <button type="button" id="unwrappedTrainingBtn" class="training-save-btn" aria-haspopup="dialog" disabled>保存训练样本</button>
                 <button type="button" id="unwrappedOpenOutputBtn">打开目录</button>
               </div>
             </div>
@@ -507,6 +508,7 @@
                   <strong id="templatePaneTitle">模板分割</strong>
                   <span id="templatePaneMeta"></span>
                 </div>
+                <span id="compareAlignmentStatus" role="status" hidden></span>
                 <label class="inspection-inline-toggle" id="templateFlipWrap" hidden>
                   <input type="checkbox" id="templateFollowFlip" checked>
                   <span>跟随本次掉头方向</span>
@@ -530,14 +532,19 @@
                   <strong id="currentPaneTitle">本次分割</strong>
                   <span id="currentPaneMeta"></span>
                 </div>
+                <label class="inspection-inline-toggle" id="alignCurrentWrap" hidden title="按匹配孔位对齐展开图，取消勾选可查看原图">
+                  <input type="checkbox" id="alignCurrent" checked>
+                  <span>对齐模板</span>
+                </label>
                 <label class="inspection-inline-toggle" id="compareRefWrap">
                   <input type="checkbox" id="showRefOverlay" checked>
-                  <span>叠加模板参考轮廓</span>
+                  <span>参考轮廓</span>
                 </label>
               </div>
               <div class="inspection-scroll" id="pipeImageScroll" tabindex="0" aria-label="展开图滚动区域">
                 <div class="inspection-image-stack" id="pipeImageStack">
                   <img id="pipeUnwrappedImage" alt="当前钢管展开图" hidden>
+                  <canvas id="pipeAlignedSurface" aria-label="对齐模板的钢管展开图" hidden></canvas>
                   <canvas id="pipeInspectionOverlay" aria-hidden="true" hidden></canvas>
                 </div>
                 <div class="inspection-placeholder" id="pipeImagePlaceholder">
@@ -602,6 +609,7 @@
                 <p id="pipeVerdictActionNote" class="inspection-action-note" hidden></p>
               </div>
             </div>
+            <button type="button" id="pipeTrainingBtn" class="training-save-btn" aria-haspopup="dialog" disabled>保存训练样本</button>
           </section>
 
           <section class="inspection-panel panel" aria-labelledby="inspectionControlsTitle">
@@ -730,6 +738,7 @@
                 <button id="pipeChooseOutputBtn" type="button">更改目录</button>
                 <button id="pipeOpenOutputBtn" type="button">打开目录</button>
               </div>
+              <p class="inspection-hint">更改目录后会自动创建「训练样本」文件夹，按人工审核结果分为「通过」和「不通过」。</p>
               <div class="inspection-classify-box" id="pipeClassifyBox" data-enabled="true">
                 <div class="inspection-classify-head">
                   <span class="inspection-classify-title">按判别结果分类存储</span>
@@ -1107,6 +1116,20 @@
       </div>
     </article>
   </template>
+
+  <dialog id="trainingReview" class="training-review" aria-labelledby="trainingTitle" aria-describedby="trainingHelp">
+    <h2 id="trainingTitle">人工审核 · 保存训练样本</h2>
+    <p id="trainingHelp">请按实际检查结果选择。仅保存副本，原检测结果保持不变。</p>
+    <dl>
+      <dt>采集批次</dt><dd id="trainingBatch"></dd>
+      <dt>保存位置</dt><dd id="trainingPath"></dd>
+    </dl>
+    <div class="training-actions">
+      <button type="button" id="trainingCancel" autofocus>取消</button>
+      <button type="button" data-verdict="fail">不通过并保存</button>
+      <button type="button" data-verdict="pass">通过并保存</button>
+    </div>
+  </dialog>
 
   <script src="app.js"></script>
   <script src="pipe_inspection_ui.js"></script>

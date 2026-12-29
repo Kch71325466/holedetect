@@ -12687,7 +12687,7 @@
   "classified_storage": {
     "enabled": true,
     "mode": "status",
-    "group_by_date": false,
+    "group_by_date": true,
     "group_by_template": true
   }
 }

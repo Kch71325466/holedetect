@@ -29,6 +29,7 @@ import numpy as np
 
 from image_codec import create_unwrapped_image, encode_mono8_png, mono8_to_preview_bmp, write_encoded_png, write_mono8_png
 from unwrap_output import OutputSizes
+from pipe_inspection import ensure_training_dirs, iter_managed_batch_dirs, training_sample_label
 
 ROOT = Path(__file__).resolve().parent
 
@@ -771,6 +772,10 @@ class HikRobotService:
                 pass
         self.unwrap_size = self.output_sizes.native
         self._load_settings()
+        try:
+            ensure_training_dirs(self.output_dir(create=False))
+        except (OSError, ValueError) as exc:
+            self._log("WARN", f"无法创建训练样本目录，请检查存储位置：{exc}")
         self._restore_latest_unwrapped()
         self._initialize_sdk()
 
@@ -780,7 +785,6 @@ class HikRobotService:
             if not root.exists():
                 return
             try:
-                from pipe_inspection import iter_managed_batch_dirs
                 candidates = iter_managed_batch_dirs(root, require_inspection=False)
             except Exception:
                 candidates = [item for item in root.iterdir() if item.is_dir()]
@@ -813,6 +817,8 @@ class HikRobotService:
                 self.latest_unwrapped_path = image_path
                 self.latest_unwrapped_info = {
                     "pipe_id": manifest.get("pipe_id", folder.name),
+                    "output_path": str(root),
+                    "training_label": training_sample_label(root, folder.name),
                     "file": str(image_path),
                     "category_dir": category_dir,
                     "width": unwrapped.get("width", 0),
@@ -2032,7 +2038,7 @@ class HikRobotService:
         path = Path(raw_value)
         if not path.is_absolute():
             path = ROOT / path
-        path.mkdir(parents=True, exist_ok=True)
+        ensure_training_dirs(path)
         self.config["output_dir"] = raw_value if not Path(raw_value).is_absolute() else str(path)
         self.save_settings()
 
@@ -2494,6 +2500,7 @@ class HikRobotService:
                         self._latest_png = png
                         self.latest_unwrapped_path = unwrapped_path
                         self.latest_unwrapped_info = dict(composite_record, pipe_id=pipe_id, file=str(unwrapped_path),
+                            output_path=str(folder.parent),
                             captured_at=moment.isoformat(timespec="milliseconds"), raw_images_ready=False,
                             archive_status="pending", result_ready_ms=timeline["durations_ms"]["result_ready_from_start"],
                             timeline=timeline)

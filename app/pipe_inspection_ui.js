@@ -70,6 +70,7 @@
   const enrollSourceNote = byId("pipeEnrollSourceNote");
   const recaptureSampleBtn = byId("pipeRecaptureSample");
   const record = byId("pipeRecordTemplate");
+  const trainingBtn = byId("pipeTrainingBtn");
   const backend = byId("pipeInferenceBackend");
   const toggle = byId("pipeInspectionToggle");
   const form = byId("pipeTemplateForm");
@@ -119,6 +120,10 @@
 
   const currentPane = byId("currentPane");
   const currentPaneBar = byId("currentPaneBar");
+  const alignedSurface = byId("pipeAlignedSurface");
+  const alignCurrent = byId("alignCurrent");
+  const alignWrap = byId("alignCurrentWrap");
+  const alignmentStatus = byId("compareAlignmentStatus");
   const currentPaneTitle = byId("currentPaneTitle");
   const currentPaneMeta = byId("currentPaneMeta");
   const scroll = byId("pipeImageScroll");
@@ -301,6 +306,7 @@
   let viewMode = "current"; // "current" | "template" | "compare"
   let templateCache = new Map();
   let templateDetail = null;
+  let comparison = null;
   let templateLoadingId = "";
   let templateLoadedId = "";
   let templateImageError = false;
@@ -415,9 +421,104 @@
       (res.findings || []).some((f) => f.reference_contours?.length || f.kind === "missing"));
   }
 
+  // reference_center is already projected onto the published sample, including
+  // its cut and any wall correction. Use one inverse rigid motion for the whole
+  // view so actual hole deviations and unmatched defects remain visible.
+  function comparisonPose(res, template) {
+    if (!res || !template || res.template_id !== template.id || res.pipe_id !== activePipeId() ||
+        !res.alignment || typeof res.alignment.flipped !== "boolean" ||
+        res.status === "pending" || res.status === "mismatch" || res.failure_kind === "mismatch" ||
+        ["template_mismatch", "wrong_template", "ambiguous_pose"].includes(res.reason_code)) return null;
+    const flipped = res.alignment.flipped;
+    const holes = new Map(template.holes.map(h => [h.index, h]));
+    const paired = new Set();
+    const xs = [], ys = [];
+    const valid = p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]);
+    for (const f of res.findings || []) {
+      const h = holes.get(f.template_index);
+      if (!h || paired.has(h.index) || !valid(h.center) || !valid(f.center) ||
+          isReferenceOnlyFinding(f) || surfaceDefectPalette[f.kind] || f.kind === "extra" ||
+          ["unaligned", "ambiguous", "extra", "out_of_range"].includes(f.suspect_kind)) continue;
+      const point = valid(f.reference_center) ? f.reference_center : f.center;
+      const x = point[0] / res.width, y = point[1] / res.height;
+      const dx = h.center[0] / template.width - (flipped ? 1 - x : x);
+      // Unwrap all offsets around the first pair before taking their median.
+      xs.push(dx - Math.round(dx - (xs[0] || 0)));
+      ys.push(h.center[1] / template.height - (flipped ? 1 - y : y));
+      paired.add(h.index);
+    }
+    if (!paired.size) return null;
+    function median(values) {
+      values.sort((a, b) => a - b);
+      const mid = Math.floor(values.length / 2);
+      return (values[mid] + values[Math.floor((values.length - 1) / 2)]) / 2;
+    }
+    const dx = median(xs);
+    return { flipped, dx: dx - Math.round(dx), dy: median(ys), count: paired.size };
+  }
+
+  function refreshComparison() {
+    const res = activeResult();
+    const ready = viewMode === "compare" && !image.hidden && !templateImage.hidden &&
+      res?.width === image.naturalWidth && res?.height === image.naturalHeight &&
+      templateDetail?.id === templateLoadedId && templateDetail?.id === currentTemplateId() &&
+      templateDetail?.width === templateImage.naturalWidth && templateDetail?.height === templateImage.naturalHeight;
+    const pose = ready ? comparisonPose(res, templateDetail) : null;
+    const enabled = pose && alignCurrent.checked;
+    alignWrap.hidden = !pose;
+    templateFlipWrap.hidden = !pose?.flipped || Boolean(enabled);
+    alignmentStatus.hidden = !ready || !res?.status || res.status === "pending";
+    alignmentStatus.dataset.aligned = String(Boolean(enabled));
+    alignmentStatus.textContent = !pose ? "未匹配 · 原图" : !enabled ? "原图" :
+      `${pose.count < templateDetail.holes.length ? "部分匹配 · " : ""}已对齐 ${pose.count}/${templateDetail.holes.length}`;
+    if (enabled && comparison?.result === res && comparison.template === templateDetail &&
+        comparison.src === image.src) return;
+    if (!enabled && !comparison) return;
+    comparison = enabled ? { ...pose, result: res, template: templateDetail, src: image.src } : null;
+    image.parentElement.classList.toggle("compare-aligned", Boolean(comparison));
+    alignedSurface.hidden = !comparison;
+    if (comparison) {
+      const { width, height } = res;
+      alignedSurface.width = width;
+      alignedSurface.height = height;
+      const ctx = alignedSurface.getContext("2d");
+      const dx = Math.round(comparison.dx * width);
+      comparison.dx = dx / width;
+      // Circumference wraps. Axial movement is handled by layout margins so
+      // neither end is clipped and nothing from the tail appears at the head.
+      ctx.translate(dx, 0);
+      if (comparison.flipped) {
+        ctx.translate(width, height);
+        ctx.scale(-1, -1);
+      }
+      ctx.drawImage(image, 0, 0);
+      if (dx) ctx.drawImage(image, (comparison.flipped ? 1 : -1) * Math.sign(dx) * width, 0);
+    } else {
+      alignedSurface.width = alignedSurface.height = 0;
+    }
+    sizeImages();
+    drawOverlay();
+    drawTemplateOverlay();
+  }
+
+  function comparePoint([x, y], wrap = true) {
+    const { width, height } = comparison.result;
+    const u = (comparison.flipped ? width - x : x) + comparison.dx * width;
+    return [wrap ? (u % width + width) % width : u, comparison.flipped ? height - y : y];
+  }
+
+  function compareFinding(finding) {
+    if (!comparison) return finding;
+    const wrap = !isWideSurfaceFinding(finding);
+    const map = polygons => polygons?.map(poly => poly.map(point => comparePoint(point, wrap)));
+    return { ...finding, center: comparePoint(finding.center), contours: map(finding.contours),
+      reference_center: finding.reference_center && comparePoint(finding.reference_center),
+      reference_contours: map(finding.reference_contours) };
+  }
+
   function isTemplateFlipped() {
     const res = activeResult();
-    return viewMode === "compare" && Boolean(res?.alignment?.flipped) && templateFollowFlip.checked;
+    return viewMode === "compare" && !templateFlipWrap.hidden && Boolean(res?.alignment?.flipped) && templateFollowFlip.checked;
   }
 
   function applyHistoryCollapsed() {
@@ -627,7 +728,17 @@
     historyBackToLiveBtn.textContent = "返回实时检测";
   }
 
+  function updateTrainingButton() {
+    const ready = viewMode !== "template" && !image.hidden && !historyDeleting &&
+      (historyMode ? canEnrollCurrentHistory() : activeResult()?.status !== "pending");
+    window.consoleBus.updateTrainingButton(trainingBtn,
+      historyMode ? historyRecord?.folder_name : livePipeId,
+      historyMode ? historyRecord?.captured_at : liveCapturedAt, ready,
+      historyMode ? historyRecord?.training_label : "");
+  }
+
   function updateControls() {
+    updateTrainingButton();
     const sampleWaiting = Boolean(sampleCapture?.active);
     const locked = !settings || settings.enabled || busy || settings?.recording || sampleWaiting;
     const hasTemplate = Boolean(settings?.active_template);
@@ -730,7 +841,7 @@
     toggle.setAttribute("aria-pressed", String(Boolean(settings?.enabled)));
 
     currentRefToggleWrap.hidden = viewMode !== "current" || !hasReferenceContours();
-    templateFlipWrap.hidden = viewMode !== "compare" || !res?.alignment?.flipped;
+    refreshComparison();
     renderSampleCapturePanel();
     updateLineState();
     updateHistoryBanner();
@@ -925,13 +1036,13 @@
     if (container.clientWidth < 20 || container.clientHeight < 20) return null;
     const w = Math.max(40, container.clientWidth - 24);
     const h = Math.max(40, container.clientHeight - 24);
-    return Math.min(w / imgEl.naturalWidth, h / imgEl.naturalHeight, 1);
+    return Math.min(w / imgEl.naturalWidth, h / (imgEl.naturalHeight * (1 + Math.abs(comparison?.dy || 0))), 1);
   }
 
   function activeFitScale() {
     const scales = [];
     if (viewMode !== "template") {
-      const s = fitScaleFor(scroll, image);
+      const s = fitScaleFor(scroll, comparison ? templateImage : image);
       if (s !== null) scales.push(s);
     }
     if (viewMode !== "current") {
@@ -952,7 +1063,7 @@
   function activeFitWidthScale() {
     const scales = [];
     if (viewMode !== "template") {
-      const s = fitWidthScaleFor(scroll, image);
+      const s = fitWidthScaleFor(scroll, comparison ? templateImage : image);
       if (s !== null) scales.push(s);
     }
     if (viewMode !== "current") {
@@ -984,9 +1095,13 @@
       }
     }
     const scale = currentScale();
-    if (!image.hidden && image.naturalWidth) {
-      image.parentElement.style.width = `${Math.max(1, Math.floor(image.naturalWidth * scale))}px`;
-    }
+    const base = comparison ? templateImage : image;
+    const displayWidth = Math.max(1, Math.floor(base.naturalWidth * scale));
+    if (!image.hidden && image.naturalWidth) image.parentElement.style.width = `${displayWidth}px`;
+    const shift = comparison ? comparison.dy * displayWidth * base.naturalHeight / base.naturalWidth : 0;
+    alignedSurface.style.aspectRatio = comparison ? `${base.naturalWidth} / ${base.naturalHeight}` : "";
+    image.parentElement.style.marginTop = templateImage.parentElement.style.marginBottom = `${Math.max(0, shift)}px`;
+    templateImage.parentElement.style.marginTop = image.parentElement.style.marginBottom = `${Math.max(0, -shift)}px`;
     if (!templateImage.hidden && templateImage.naturalWidth) {
       templateImage.parentElement.style.width = `${Math.max(1, Math.floor(templateImage.naturalWidth * scale))}px`;
     }
@@ -1055,7 +1170,7 @@
     });
 
     for (const idx of drawOrder) {
-      const finding = findings[idx];
+      const finding = compareFinding(findings[idx]);
       const [cx, cy] = finding.center;
       const ok = finding.kind === "ok";
       const review = finding.kind === "review";
@@ -1075,7 +1190,7 @@
       const surfaceStyle = surfaceDefectPalette[finding.kind] || null;
       const wideSurface = isWideSurfaceFinding(finding);
       const contours = wideSurface ? (finding.contours || []) : unwrapContours(finding.contours, cx, width);
-      const drawShifts = wideSurface ? [0] : shifts;
+      const drawShifts = wideSurface && !comparison ? [0] : shifts;
       const points = contours.flat();
       ctx.lineWidth = Math.max(1.5, (highlighted ? 2.6 : 1.6) * unit);
       if (!refOnly) {
@@ -1101,11 +1216,13 @@
         if (wideSurface && contours.length) {
           for (const poly of contours) {
             if (!poly.length) continue;
-            const left = Math.max(0, Math.min(...poly.map((p) => p[0])) - margin);
-            const right = Math.min(width, Math.max(...poly.map((p) => p[0])) + margin);
+            const left = Math.min(...poly.map((p) => p[0])) - margin;
+            const right = Math.max(...poly.map((p) => p[0])) + margin;
             const top = Math.max(0, Math.min(...poly.map((p) => p[1])) - margin);
             const bottom = Math.min(height, Math.max(...poly.map((p) => p[1])) + margin);
-            ctx.strokeRect(left, top, Math.max(1, right - left), Math.max(1, bottom - top));
+            for (const shift of drawShifts) {
+              ctx.strokeRect(left + shift, top, Math.max(1, right - left), Math.max(1, bottom - top));
+            }
           }
         } else {
           const left0 = (points.length ? Math.min(...points.map((p) => p[0])) : cx - 5 * unit) - margin;
@@ -1215,11 +1332,11 @@
       zoom = minZoom;
       sizeImages();
     }
-    const scale = currentScale();
-    const displayW = Math.max(1, Math.floor(imgEl.naturalWidth * scale));
-    const displayH = Math.max(1, Math.floor(imgEl.naturalHeight * scale));
+    const stack = imgEl.parentElement;
+    const displayW = stack.offsetWidth;
+    const displayH = stack.offsetHeight;
     const targetX = (cx / imgWidth) * displayW - container.clientWidth / 2;
-    const targetY = (cy / imgHeight) * displayH - container.clientHeight / 2;
+    const targetY = (cy / imgHeight) * displayH + (parseFloat(stack.style.marginTop) || 0) - container.clientHeight / 2;
     suppressSyncUntil = performance.now() + 650;
     container.scrollTo({
       left: Math.max(0, targetX),
@@ -1228,7 +1345,7 @@
     });
   }
 
-  function renderCompareTable(autoOpen = false) {
+  function renderCompareTable() {
     compareHead.replaceChildren();
     compareBody.replaceChildren();
 
@@ -1238,7 +1355,6 @@
         return;
       }
       compareDrawer.hidden = false;
-      if (autoOpen) compareDrawer.open = true;
       compareDrawerTitle.textContent = `模板「${templateDetail.name}」分割孔洞明细`;
       compareDrawerSummary.textContent = `共 ${templateDetail.holes.length} 孔 · 点击行定位`;
       const headRow = document.createElement("tr");
@@ -1310,16 +1426,12 @@
         return;
       }
       compareDrawer.hidden = false;
-      if (autoOpen) {
-        compareDrawer.open = res?.failure_kind === "review" || isMismatch || (historyMode && defectCount > 0);
-      }
       compareDrawerTitle.textContent = historyMode ? "历史检测孔洞明细" : "本次检测孔洞明细";
       compareDrawerSummary.textContent = `${summaryCounts} · 点击行定位`;
     } else {
       // Compare mode
       if (!findings.length) {
         compareDrawer.hidden = false;
-        if (autoOpen) compareDrawer.open = true;
         compareDrawerTitle.textContent = historyMode ? "模板与历史孔洞对比" : "模板与本次孔洞对比";
         if (res?.failure_kind === "review" || isMismatch) {
           const legacyHint = res.hole_count > 0 ? "（该旧记录未保存分割轮廓）" : "";
@@ -1333,7 +1445,6 @@
         return;
       }
       compareDrawer.hidden = false;
-      if (autoOpen) compareDrawer.open = true;
       compareDrawerTitle.textContent = historyMode ? "模板与历史孔洞逐孔对比" : "模板与本次孔洞逐孔对比";
       compareDrawerSummary.textContent = `${summaryCounts} · 点击行同步定位`;
     }
@@ -1395,7 +1506,11 @@
         drawOverlay();
         drawTemplateOverlay();
         if (finding.center && res?.width && res?.height) {
-          scrollPaneTo(scroll, image, finding.center[0], finding.center[1], res.width, res.height);
+          const [x, y] = comparison ? comparePoint(finding.center) : finding.center;
+          scrollPaneTo(scroll, image, x, y, res.width, res.height);
+          if (comparison && !finding.template_index) {
+            scrollPaneTo(templateScroll, templateImage, x, y + comparison.dy * res.height, res.width, res.height);
+          }
         }
         if (viewMode === "compare" && templateDetail && finding.template_index) {
           const thole = templateDetail.holes.find((h) => h.index === finding.template_index);
@@ -1512,6 +1627,7 @@
   function setViewMode(nextMode) {
     if (nextMode === "template" && !canOpenTemplateMode()) return;
     if (nextMode === "compare" && !canOpenCompareMode()) return;
+    if (nextMode !== viewMode) compareDrawer.open = false;
     viewMode = nextMode;
     selectedCompareKey = "";
     viewerStage.dataset.mode = viewMode;
@@ -1521,12 +1637,8 @@
     resetZoom();
     updateViewerHeader();
     updateControls();
-    if (viewMode !== "current") {
-      void ensureTemplateLoaded();
-      renderCompareTable(true);
-    } else {
-      renderCompareTable(true);
-    }
+    if (viewMode !== "current") void ensureTemplateLoaded();
+    renderCompareTable();
     requestAnimationFrame(() => {
       sizeImages();
       drawOverlay();
@@ -1566,6 +1678,7 @@
 
   function renderCurrentSurface() {
     selectedCompareKey = "";
+    compareDrawer.open = false;
     if (viewMode !== "template") resetZoom();
     if (historyMode) {
       if (historyLoading) {
@@ -1616,7 +1729,7 @@
     }
     updateViewerHeader();
     showStatus();
-    renderCompareTable(true);
+    renderCompareTable();
     updateControls();
     if (viewMode !== "current") void ensureTemplateLoaded();
   }
@@ -2219,7 +2332,7 @@
           updateViewerHeader();
           updateControls();
           drawOverlay();
-          renderCompareTable(liveResult?.failure_kind === "review" || liveResult?.failure_kind === "mismatch");
+          renderCompareTable();
           if (viewMode === "compare") void ensureTemplateLoaded();
         }
       } while (liveResult?.status === "pending");
@@ -2504,6 +2617,7 @@
     if (serverState.latest_unwrapped) {
       handleLiveCapture(serverState.latest_unwrapped);
     }
+    updateTrainingButton();
 
     const attempt = serverState.save_pipe_id;
     const phase = serverState.save_phase;
@@ -2537,6 +2651,7 @@
           void refreshHistory({ silent: true });
           if (!historyMode) {
             showStatus();
+            updateControls();
             drawOverlay();
           }
         }
@@ -2554,6 +2669,7 @@
     const maxSrcY = Math.max(1, source.scrollHeight - source.clientHeight);
     const maxDstY = Math.max(1, target.scrollHeight - target.clientHeight);
     target.scrollTop = (source.scrollTop / maxSrcY) * maxDstY;
+    if (comparison) target.scrollLeft = source.scrollLeft;
     requestAnimationFrame(() => { syncingScroll = false; });
   }
 
@@ -2737,6 +2853,7 @@
   });
 
   // Overlay & Settings events
+  alignCurrent.addEventListener("change", refreshComparison);
   showRefOverlay.addEventListener("change", drawOverlay);
   showCurrentRefOverlay.addEventListener("change", drawOverlay);
   templateFollowFlip.addEventListener("change", drawTemplateOverlay);

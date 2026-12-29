@@ -36,6 +36,8 @@
     unwrappedFitBtn: document.getElementById("unwrappedFitBtn"),
     unwrappedZoomInBtn: document.getElementById("unwrappedZoomInBtn"),
     unwrappedOpenOutputBtn: document.getElementById("unwrappedOpenOutputBtn"),
+    unwrappedTrainingBtn: document.getElementById("unwrappedTrainingBtn"),
+    trainingReview: document.getElementById("trainingReview"),
     clockTime: document.getElementById("clockTime"),
     clockDate: document.getElementById("clockDate"),
     appFullscreenBtn: document.getElementById("appFullscreenBtn"),
@@ -718,6 +720,64 @@
     }
   }
 
+  let lastTrainingSample = null;
+
+  function updateTrainingButton(button, folderName, capturedAt, ready, label = "") {
+    const server = state.server;
+    const saving = folderName && folderName === server?.save_pipe_id && server.save_phase !== "completed";
+    const outputPath = server?.output_path;
+    const latest = server?.latest_unwrapped;
+    const changedDisk = latest?.pipe_id === folderName && latest?.output_path && latest.output_path !== outputPath;
+    if (lastTrainingSample && lastTrainingSample.output_path === outputPath &&
+        lastTrainingSample.folder_name === folderName && lastTrainingSample.captured_at === capturedAt) {
+      label = lastTrainingSample.label;
+    }
+    const text = label ? `已存训练样本 · ${label}` : "保存训练样本";
+    if (button.textContent !== text) button.textContent = text;
+    button.toggleAttribute("data-saved", Boolean(label));
+    button.disabled = Boolean(label) || changedDisk || !ready || !outputPath || !folderName || !capturedAt || saving || folderName.startsWith("incomplete_");
+    if (changedDisk) {
+      button.title = "存储目录已更改，请选择新目录的采集记录";
+      return;
+    }
+    if (label) {
+      button.title = `该批次已按人工审核结果「${label}」保存`;
+      return;
+    }
+    button.title = button.disabled ? "请选择已完整归档的展开图" : "人工审核后保存四路原图、展开图及采集记录";
+    button.onclick = () => {
+      // Pin the reviewed batch even if the next pipe arrives while the dialog is open.
+      const target = { folder_name: folderName, captured_at: capturedAt, output_path: outputPath };
+      document.getElementById("trainingBatch").textContent = folderName;
+      document.getElementById("trainingPath").textContent = `${outputPath.replace(/[\\/]$/, "")}\\训练样本`;
+      for (const action of ui.trainingReview.querySelectorAll("[data-verdict]")) {
+        action.onclick = () => saveTrainingSample(target, action);
+      }
+      ui.trainingReview.showModal();
+    };
+  }
+
+  async function saveTrainingSample(target, action) {
+    const dialog = ui.trainingReview;
+    const original = action.textContent;
+    action.textContent = "保存中…";
+    for (const button of dialog.querySelectorAll("button")) button.disabled = true;
+    dialog.oncancel = (event) => event.preventDefault();
+    try {
+      const saved = await apiRequest("/api/inspection/training-samples", { ...target, verdict: action.dataset.verdict });
+      lastTrainingSample = { ...target, label: saved.label };
+      void pollState();
+      showToast(`${saved.already_saved ? "训练样本已存在" : "训练样本已保存"} · ${saved.label}`, saved.path);
+    } catch (error) {
+      showToast("训练样本未保存", error.message, "error");
+    } finally {
+      dialog.oncancel = null;
+      for (const button of dialog.querySelectorAll("button")) button.disabled = false;
+      action.textContent = original;
+      dialog.close();
+    }
+  }
+
   function updateUnwrappedResult(result, reveal = false) {
     if (!result || !result.url) return false;
     const pipeId = String(result.pipe_id || "");
@@ -739,6 +799,7 @@
         ui.unwrappedScroll.scrollTo(0, 0);
         ui.unwrappedImage.hidden = false;
         ui.unwrappedPlaceholder.hidden = true;
+        updateTrainingButton(ui.unwrappedTrainingBtn, pipeId, stamp, true, result.training_label);
       };
       ui.unwrappedImage.onerror = () => {
         state.retryUnwrappedImage = true;
@@ -751,6 +812,7 @@
       url.searchParams.set("pipe", pipeId);
       ui.unwrappedImage.src = url.href;
     }
+    updateTrainingButton(ui.unwrappedTrainingBtn, pipeId, stamp, !ui.unwrappedImage.hidden, result.training_label);
     const meta = [`${result.width || "?"} × ${result.height || "?"}`, pipeId || "最新结果"];
     if (result.message) meta.unshift(result.message);
     if (result.result_ready_ms) meta.push(`触发至可取图 ${Math.round(result.result_ready_ms)} ms`);
@@ -1591,6 +1653,7 @@
     ui.unwrappedFitBtn.addEventListener("click", () => { fitUnwrappedWidth(); ui.unwrappedScroll.scrollLeft = 0; });
     ui.unwrappedZoomInBtn.addEventListener("click", () => changeUnwrappedZoom(0.25));
     ui.unwrappedOpenOutputBtn.addEventListener("click", () => runAction(ui.unwrappedOpenOutputBtn, "打开中", openOutputDirectory));
+    document.getElementById("trainingCancel").addEventListener("click", () => ui.trainingReview.close());
     ui.refreshBtn.addEventListener("click", () => runAction(ui.refreshBtn, "刷新中", refreshDevices));
     ui.connectAllBtn.addEventListener("click", () => runAction(ui.connectAllBtn, "连接中", connectAll));
     ui.disconnectAllBtn.addEventListener("click", () => runAction(ui.disconnectAllBtn, "断开中", disconnectAll));
@@ -1755,6 +1818,7 @@
 
   window.consoleBus = {
     showToast,
+    updateTrainingButton,
     getView: () => state.view,
     setView,
     getServerState: () => state.server,
