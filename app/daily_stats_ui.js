@@ -92,6 +92,8 @@
     slug_retained: "孔皮未脱落",
     white_paint: "白漆字",
     cut_mark: "切割痕迹",
+    scratch: "划痕",
+    weld: "焊接",
   };
 
   const params = new URLSearchParams(window.location.search);

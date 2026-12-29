@@ -12680,7 +12680,7 @@
   "tolerances": {
     "max_rotation_deg": 180.0,
     "max_axial_pct": 5.0,
-    "position_pct": 0.5,
+    "position_pct": 1.0,
     "size_pct": 35.0,
     "shape_iou": 0.55
   },

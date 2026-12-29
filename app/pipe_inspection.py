@@ -53,9 +53,11 @@ _DEFECT_LABELS = (
     ("slug_retained", "孔皮未脱落"),
     ("white_paint", "白漆字"),
     ("cut_mark", "切割痕迹"),
+    ("scratch", "划痕"),
+    ("weld", "焊接"),
 )
 _DEFECT_SUBDIR_NAMES = frozenset(label for _, label in _DEFECT_LABELS) | frozenset({"多项异常", "其他异常", "孔片未脱落"})
-_SURFACE_DEFECT_KEYS = frozenset({"slug_retained", "white_paint", "cut_mark"})
+_SURFACE_DEFECT_KEYS = frozenset({"slug_retained", "white_paint", "cut_mark", "scratch", "weld"})
 _DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WIN_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
@@ -93,7 +95,7 @@ def _infer_reason_code(status: str, reason: str) -> str:
             return "wrong_template"
         return "template_mismatch"
     if status == "fail":
-        has_surface = any(tok in text for tok in ("孔片未脱落", "孔皮未脱落", "白漆字", "切割痕迹"))
+        has_surface = any(tok in text for tok in ("孔片未脱落", "孔皮未脱落", "白漆字", "切割痕迹", "划痕", "焊接"))
         has_hole = "孔洞异常" in text
         if has_surface and has_hole:
             return "hole_and_surface_defect"
@@ -188,33 +190,48 @@ def build_verdict_guidance(result: dict) -> str:
         has_slug = bool(counts.get("slug_retained"))
         has_paint = bool(counts.get("white_paint"))
         has_cut = bool(counts.get("cut_mark"))
-        has_surface_defect = has_slug or has_paint or has_cut
+        has_scratch = bool(counts.get("scratch"))
+        has_weld = bool(counts.get("weld"))
+        surface_kinds_present = [
+            key for key in ("slug_retained", "white_paint", "cut_mark", "scratch", "weld") if counts.get(key)
+        ]
+        has_surface_defect = bool(surface_kinds_present)
         if parts:
             summary = "、".join(parts)
             if has_surface_defect and not has_hole_defect:
-                if has_slug and not (has_paint or has_cut):
+                if surface_kinds_present == ["slug_retained"]:
                     advice = (
                         f"隔离该根钢管并核验未脱落孔位（{summary}），手工敲除残留孔皮后可复检放行；"
                         "若连续出现请排查激光切割功率、焦距或辅助气压。"
                     )
-                elif has_paint and not (has_slug or has_cut):
+                elif surface_kinds_present == ["white_paint"]:
                     advice = (
                         f"隔离该根钢管并核查表面白漆标记（{summary}），确认是否为不良品/留样标识或待返工管件。"
                     )
-                elif has_cut and not (has_slug or has_paint):
+                elif surface_kinds_present == ["cut_mark"]:
                     advice = (
                         f"隔离该根钢管并核验表面切割痕迹（{summary}），排查激光误切、未切断或引线残留，"
                         "确认异常后按不合格品处理。"
                     )
+                elif surface_kinds_present == ["scratch"]:
+                    advice = (
+                        f"隔离该根钢管并核验表面划痕区域（{summary}），排查输送滚轮、导轨或装夹刮伤，"
+                        "确认伤损深度后按返工或不合格品处理。"
+                    )
+                elif surface_kinds_present == ["weld"]:
+                    advice = (
+                        f"隔离该根钢管并核验环向焊接接头（{summary}），确认是否为拼接焊管或异常补焊，"
+                        "按不合格品隔离处理。"
+                    )
                 else:
                     advice = (
-                        f"隔离该根钢管并核验表面异常区域（{summary}），排查残留孔皮、白漆标识与激光切痕，"
+                        f"隔离该根钢管并核验表面异常区域（{summary}），排查残留孔皮、白漆标识、激光切痕、表面划痕及焊接接头，"
                         "确认后按返工或不合格品流程处理。"
                     )
             elif has_surface_defect and has_hole_defect:
                 advice = (
                     f"隔离该根钢管并对照「模板对比」逐项核验（{summary}），"
-                    "同步排查冲孔/激光切割工艺及来料表面标识，确认后按不合格品处理。"
+                    "同步排查冲孔/激光切割工艺、管表划伤及来料拼接情况，确认后按不合格品处理。"
                 )
             elif has_count_defect and not has_geom_defect:
                 advice = (
@@ -238,8 +255,16 @@ def build_verdict_guidance(result: dict) -> str:
         return advice
 
     if status == "mismatch":
-        if any(isinstance(f, dict) and f.get("kind") == "slug_retained" for f in result.get("findings") or ()):
+        mismatch_findings = result.get("findings") or ()
+        if any(isinstance(f, dict) and f.get("kind") == "slug_retained" for f in mismatch_findings):
             return "检出孔皮未脱落，且孔位与模板不匹配。请隔离该管，核验伤损和管型，另选合格样管。"
+        surface_labels = [
+            label
+            for key, label in (("weld", "焊接"), ("scratch", "划痕"))
+            if any(isinstance(f, dict) and f.get("kind") == key for f in mismatch_findings)
+        ]
+        if surface_labels:
+            return f"检出{'、'.join(surface_labels)}，且孔位与模板不匹配。请隔离该管，核验伤损和管型，另选合格样管。"
         if code == "wrong_template" and matched_name:
             return (
                 f"拦停该根钢管并核对是否混料；当前孔位与模板「{matched_name}」完全吻合。"
@@ -354,7 +379,7 @@ _PIPE_TIMESTAMP_RE = re.compile(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:
 TOLERANCE_LIMITS = {
     "max_rotation_deg": (180, 0, 180),
     "max_axial_pct": (5, 0, 25),
-    "position_pct": (0.5, 0.01, 5),
+    "position_pct": (1.0, 0.01, 5),
     "size_pct": (35, 0, 100),
     "shape_iou": (0.55, 0, 1),
 }
@@ -1313,8 +1338,13 @@ class PipeInspection:
             self._recording = True
         try:
             detection = self._segment(png, info, backend)
-            if any(a["kind"] == "slug_retained" for a in detection.get("anomalies") or ()):
+            anomalies = detection.get("anomalies") or ()
+            if any(a["kind"] == "slug_retained" for a in anomalies):
                 raise RuntimeError("样管检出孔皮未脱落，请核验后改用合格样管录入模板")
+            if any(a["kind"] == "weld" for a in anomalies):
+                raise RuntimeError("样管检出焊接接头，请核验后改用合格样管录入模板")
+            if any(a["kind"] == "scratch" for a in anomalies):
+                raise RuntimeError("样管检出表面划痕，请核验后改用合格样管录入模板")
             if len(detection["holes"]) < 3:
                 raise RuntimeError("对齐模板至少需要 3 个孔洞，请核对样管与分割结果")
             template_id = uuid.uuid4().hex

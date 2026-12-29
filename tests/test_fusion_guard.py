@@ -75,6 +75,19 @@ class FusionGuardTests(unittest.TestCase):
         retry.left[255:285] += 42
         self.assertFalse(ref.accepts_texture(retry, original, 3))
 
+    def test_uniform_inward_flank_lock_triggers_texture_recovery(self):
+        # A flank uniformly locked ~3% inward has zero internal width variance,
+        # yet must still trigger independent texture recovery (e.g. cam_0 shadow).
+        import copy
+        candidate = copy.deepcopy(self.profiles[0])
+        self.profiles[0][0].left[:] += 12.0
+        self.assertTrue(self.recipe.projection_reference.unstable_sides(self.profiles[0][0], 0))
+        with patch('tube_unwrap.locate_body_from_texture', return_value=candidate):
+            result = self.run_station()
+        self.assertEqual(result.status, UnwrapStatus.OK)
+        self.assertTrue(result.projection_info['applied'])
+        self.assertEqual(result.projection_info['texture_views'], ['cam_0'])
+
     def test_missing_scan_rows_in_one_camera(self):
         for level in (0, 255):
             with self.subTest(level=level):

@@ -48,6 +48,23 @@ class RepeatabilityTests(unittest.TestCase):
         bodies[1].right[:] -= 38
         self.assertIsNone(ref.apply(ring,bodies,1536,[1792]*4))
 
+    def test_one_sided_flank_dropout_does_not_pull_reference_axis(self):
+        ref = ProjectionReference('station', 1536, 1792, (1532, 1153, 764, 368), .092, (442, 436, 468, 461))
+        ring = RingAlignment((1532, 1156, 775, 372), .098, -1, 2.8, (.7,) * 4)
+        y = np.arange(4000, dtype=np.float32)
+        center = 920 + y * .004
+        bodies = []
+        for idx, d in enumerate(ref.diameters):
+            left = (center - d / 2).copy()
+            right = (center + d / 2).copy()
+            if idx == 3:
+                # Simulate a local inward notch on one flank (as in cam_270/cam_180 glare/stain).
+                left[1400:1550] += 18.0
+            bodies.append(BodyGeometry(left, right, 100, 3900, np.array([100, 0, 0, 0]), np.array([3900, 0, 0, 0])))
+        profiles, _, _ = ref.apply(ring, bodies, 1536, [1792] * 4)
+        axis, _ = profiles[3].projection_profile
+        self.assertLess(float(np.max(np.abs(axis[1350:1600] - center[1350:1600]))), 0.5)
+
     def test_illumination_jitter_does_not_change_pose_consensus(self):
         # Six complete, unique correspondences. Tiny changes used to drop one
         # point from the cluster and change the median of the remaining five.

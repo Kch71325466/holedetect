@@ -1153,6 +1153,16 @@
   color: #ff8fa3;
 }
 
+.compare-badge.scratch {
+  background: rgba(34, 211, 238, 0.2);
+  color: #67e8f9;
+}
+
+.compare-badge.weld {
+  background: rgba(251, 191, 36, 0.22);
+  color: #fde68a;
+}
+
 .compare-badge.mismatch {
   background: rgba(147, 137, 255, 0.22);
   color: #c7c1ff;
@@ -1200,6 +1210,8 @@
 .legend-slug { --legend-color: #ff9f43; }
 .legend-paint { --legend-color: #e066ff; }
 .legend-cut { --legend-color: #ff4d6d; }
+.legend-scratch { --legend-color: #22d3ee; }
+.legend-weld { --legend-color: #fbbf24; }
 .legend-template { --legend-color: #4dd4ff; }
 .inspection-legend .legend-missing::before,
 .inspection-legend .legend-template::before { border-style: dashed; }

@@ -1,11 +1,15 @@
-"""Auxiliary multi-scale surface defect detection (Option 1: frozen hole model + dual branches).
+"""Auxiliary multi-scale surface defect detection (frozen hole model + multi-branch surface suite).
 
 Branch A (native 1152x7500, 45 tiles of 640x640, GPU TensorRT-RTX / CUDA ONNX / CPU ONNX):
-- `slug_retained` (孔片未脱落)
+- `slug_retained` (孔皮未脱落)
 - `cut_mark`      (切割痕迹)
 
 Branch B (coarse 384x2500 wrapped to 5 tiles of 640x640, CPU ONNX concurrent with GPU hole seg):
-- `white_paint`   (白漆写的字)
+- `white_paint`   (白漆字)
+
+Branch C (multi-scale canonical geometry & texture analysis, CPU concurrent with GPU hole seg):
+- `weld`          (焊接)
+- `scratch`       (划痕)
 """
 
 from __future__ import annotations
@@ -54,11 +58,13 @@ RTX_VERSION = "1.7.1.116"
 INPUT_NAME = "images"
 DETECT_OUTPUTS = ("boxes", "scores")
 
-SURFACE_DEFECT_KINDS = ("slug_retained", "white_paint", "cut_mark")
+SURFACE_DEFECT_KINDS = ("slug_retained", "white_paint", "cut_mark", "scratch", "weld")
 
 SLUG_CONFIDENCE = float(os.getenv("PIPE_SLUG_CONFIDENCE", "0.45"))
 CUT_CONFIDENCE = float(os.getenv("PIPE_CUT_CONFIDENCE", "0.45"))
 PAINT_CONFIDENCE = float(os.getenv("PIPE_PAINT_CONFIDENCE", "0.45"))
+SCRATCH_CONFIDENCE = float(os.getenv("PIPE_SCRATCH_CONFIDENCE", "0.45"))
+WELD_CONFIDENCE = float(os.getenv("PIPE_WELD_CONFIDENCE", "0.45"))
 
 _INV_255 = np.float32(1.0 / 255.0)
 
@@ -806,11 +812,14 @@ def detect_white_paint(
     out_width: int,
     out_height: int,
     cut_x: int,
+    *,
+    small: np.ndarray | None = None,
 ) -> list[dict]:
     """Detect coarse-scale `white_paint` writing on 5 wrapped 640x640 tiles (safe to run concurrently on CPU)."""
     if runner is None:
         return []
-    small = cv2.resize(canonical, (PAINT_WIDTH, PAINT_HEIGHT), interpolation=cv2.INTER_AREA)
+    if small is None:
+        small = cv2.resize(canonical, (PAINT_WIDTH, PAINT_HEIGHT), interpolation=cv2.INTER_AREA)
     wrapped = cv2.copyMakeBorder(small, 0, 0, 0, TILE - PAINT_WIDTH, cv2.BORDER_WRAP)
     windows = tuple((0, y) for y in PAINT_YS)
 
@@ -903,5 +912,546 @@ def suppress_paint_blob_slugs(
             patch = canonical[y1:y2, :][:, xs]
             if patch.size and float((patch > 220).mean()) >= 0.40:
                 continue
+        kept.append(item)
+    return kept
+
+
+@dataclass
+class SurfaceFeatureCache:
+    """Precomputed hole-independent coarse & half-resolution maps for weld/scratch analysis."""
+
+    small_coarse: np.ndarray
+    weld_rough: np.ndarray
+    weld_y_bounds: tuple[int, int]
+    small_half: np.ndarray
+    scratch_resp: np.ndarray
+    scratch_ridge31: np.ndarray
+    scratch_hp5: np.ndarray
+    scratch_raw_norm: np.ndarray
+    scratch_col_strip_frac: np.ndarray
+    scratch_y_bounds: tuple[int, int]
+
+
+def _end_glare_bounds(small: np.ndarray) -> tuple[int, int]:
+    """Return interior [y_min, y_max] rows excluding saturated pipe-end glare bands."""
+    sh = small.shape[0]
+    row_med = np.median(small, axis=1)
+    y_min = int(round(sh * 0.008))
+    top_limit = int(round(sh * 0.12))
+    bright_top = np.flatnonzero(row_med[:top_limit] > 195)
+    if bright_top.size:
+        y_min = max(y_min, int(bright_top[-1]) + int(round(sh * 0.006)))
+    y_max = sh - int(round(sh * 0.006))
+    bot_start = int(round(sh * 0.88))
+    bright_bot = np.flatnonzero(row_med[bot_start:] > 195)
+    if bright_bot.size:
+        y_max = min(y_max, bot_start + int(bright_bot[0]) - int(round(sh * 0.006)))
+    return y_min, y_max
+
+
+def _rasterize_hole_mask(
+    holes: list[dict] | tuple[dict, ...],
+    out_width: int,
+    out_height: int,
+    cut_x: int,
+    target_w: int,
+    target_h: int,
+    dilate_native_px: float,
+) -> np.ndarray:
+    """Rasterize detected hole contours onto a canonical target grid with circular dilation."""
+    mask = np.zeros((target_h, target_w), dtype=np.uint8)
+    if not holes or out_width <= 0 or out_height <= 0:
+        return mask
+    sx = target_w / out_width
+    sy = target_h / out_height
+    for hole in holes:
+        for poly in hole.get("contours") or ():
+            if not poly:
+                continue
+            pts = np.asarray(poly, dtype=np.float64)
+            if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 3:
+                continue
+            xs = ((pts[:, 0] + cut_x) % out_width) * sx
+            ys = pts[:, 1] * sy
+            x0 = xs[0]
+            xs_u = x0 + ((xs - x0 + target_w * 0.5) % target_w - target_w * 0.5)
+            for shift in (-target_w, 0.0, target_w):
+                shifted = np.column_stack((xs_u + shift, ys))
+                if shifted[:, 0].max() < 0 or shifted[:, 0].min() >= target_w:
+                    continue
+                cv2.fillPoly(mask, [np.rint(shifted).astype(np.int32)], 255)
+    rad = max(1, int(round(dilate_native_px * target_w / WORK_WIDTH)))
+    if mask.any() and rad > 0:
+        pad = rad + 2
+        mw = cv2.copyMakeBorder(mask, 0, 0, pad, pad, cv2.BORDER_WRAP)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1))
+        mw = cv2.dilate(mw, kernel)
+        mask = mw[:, pad:pad + target_w]
+    return mask
+
+
+def _dark_bore_fallback_mask(small: np.ndarray, dilate_small_px: int = 8) -> np.ndarray:
+    """Fallback compact dark-bore mask when hole contours are unavailable."""
+    sh, sw = small.shape
+    spad = min(40, sw // 4)
+    sp = cv2.copyMakeBorder(small, 0, 0, spad, spad, cv2.BORDER_WRAP)
+    dark = (sp < 42).astype(np.uint8)
+    edge = min(30, sh // 10)
+    if edge > 0:
+        dark[:edge, :] = 0
+        dark[-edge:, :] = 0
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    mask_p = np.zeros_like(dark)
+    scale_area = (sw / 576.0) ** 2
+    for k in range(1, num):
+        x, y, w, h, area = stats[k]
+        if 70.0 * scale_area <= area <= 4500.0 * scale_area:
+            aspect = max(h / max(1.0, w), w / max(1.0, h))
+            if aspect <= 3.5:
+                mask_p[y:y + h, x:x + w] |= (labels[y:y + h, x:x + w] == k).astype(np.uint8) * 255
+    if mask_p.any() and dilate_small_px > 0:
+        k_d = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_small_px + 1, 2 * dilate_small_px + 1))
+        mask_p = cv2.dilate(mask_p, k_d)
+    mask = mask_p[:, spad:spad + sw].copy()
+    if spad > 0:
+        mask[:, :spad] |= mask_p[:, spad + sw:spad + sw + spad]
+        mask[:, sw - spad:] |= mask_p[:, :spad]
+    return mask
+
+
+def prepare_surface_features(canonical: np.ndarray) -> SurfaceFeatureCache | None:
+    """Precompute canonical weld and scratch feature maps (safe to run concurrently on CPU)."""
+    if canonical is None or canonical.ndim != 2 or canonical.shape != (WORK_HEIGHT, WORK_WIDTH):
+        return None
+
+    # 1) Coarse 1/3 scale (384x2500) for circumferential weld texture & shared white-paint input
+    small_coarse = cv2.resize(canonical, (PAINT_WIDTH, PAINT_HEIGHT), interpolation=cv2.INTER_AREA)
+    sw_c = PAINT_WIDTH
+    pad_c = 12
+    wp_c = cv2.copyMakeBorder(small_coarse, 0, 0, pad_c, pad_c, cv2.BORDER_WRAP).astype(np.float32)
+    gx_c = np.abs(cv2.Sobel(wp_c, cv2.CV_32F, 1, 0, ksize=3))[:, pad_c:pad_c + sw_c]
+    gy_c = np.abs(cv2.Sobel(wp_c, cv2.CV_32F, 0, 1, ksize=3))[:, pad_c:pad_c + sw_c]
+    m1_c = cv2.blur(wp_c, (11, 11))[:, pad_c:pad_c + sw_c]
+    m2_c = cv2.blur(wp_c * wp_c, (11, 11))[:, pad_c:pad_c + sw_c]
+    lstd_c = np.sqrt(np.maximum(0.0, m2_c - m1_c * m1_c))
+    # True 2D lumpy roughness: requires both |gx| and |gy| alongside local contrast,
+    # rejecting smooth 1D horizontal cut lines and dark marker strokes.
+    weld_rough = np.sqrt(np.sqrt(gx_c * gy_c) * lstd_c)
+    weld_y_bounds = _end_glare_bounds(small_coarse)
+
+    # 2) Half scale (576x3750) for localized bright metallic scratch detection
+    sh_h, sw_h = WORK_HEIGHT // 2, WORK_WIDTH // 2
+    small_half = cv2.resize(canonical, (sw_h, sh_h), interpolation=cv2.INTER_AREA)
+    spad = 48
+    wp_h = cv2.copyMakeBorder(small_half, 0, 0, spad, spad, cv2.BORDER_WRAP)
+    wp_hf = wp_h.astype(np.float32)
+
+    # Flanking horizontal wall baseline at +/-36 and +/-64 native px (immune to adjacent dark ERW seam)
+    side = cv2.blur(wp_hf, (14, 11), borderType=cv2.BORDER_REPLICATE)
+    l1 = side[:, spad - 18:spad + sw_h - 18]
+    l2 = side[:, spad - 32:spad + sw_h - 32]
+    r1 = side[:, spad + 18:spad + sw_h + 18]
+    r2 = side[:, spad + 32:spad + sw_h + 32]
+    bg_lr = np.maximum(np.maximum(l1, l2), np.maximum(r1, r2))
+    res_lr = small_half.astype(np.float32) - bg_lr
+
+    scratch_y_bounds = _end_glare_bounds(small_half)
+    y_stat_lo = max(160, scratch_y_bounds[0] + 20)
+    y_stat_hi = min(sh_h - 100, scratch_y_bounds[1] - 20)
+    if y_stat_hi <= y_stat_lo + 40:
+        y_stat_lo, y_stat_hi = 0, sh_h
+
+    # Column-wise baseline of res_lr clamped >= 0: cancels persistent vertical ERW ridges
+    # without allowing dark oil blotches to fabricate positive excess.
+    col_res_base = np.maximum(0.0, np.percentile(res_lr[y_stat_lo:y_stat_hi:4, :], 55, axis=0))
+
+    # Full-pipe continuous rough bright grinding-strip coverage along each column
+    k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (29, 1))
+    tophat_sub = cv2.morphologyEx(wp_h[y_stat_lo:y_stat_hi:4, :], cv2.MORPH_TOPHAT, k_open)[:, spad:spad + sw_h]
+    scratch_col_strip_frac = (tophat_sub >= 22).mean(axis=0).astype(np.float32)
+
+    wall_bright = float(np.median(small_half[y_stat_lo:y_stat_hi:4, :]))
+    exp_scale = np.float32(108.0 / float(np.clip(wall_bright, 55.0, 175.0)))
+
+    scratch_resp = cv2.GaussianBlur((res_lr - col_res_base[None, :]) * exp_scale, (3, 7), 0)
+    blur_x31 = cv2.GaussianBlur(wp_hf, (31, 3), 0)[:, spad:spad + sw_h]
+    scratch_ridge31 = np.maximum(0.0, small_half.astype(np.float32) - blur_x31) * exp_scale
+    scratch_hp5 = np.abs(small_half.astype(np.float32) - cv2.GaussianBlur(wp_hf, (5, 5), 0)[:, spad:spad + sw_h]) * exp_scale
+    scratch_raw_norm = small_half.astype(np.float32) * exp_scale
+
+    return SurfaceFeatureCache(
+        small_coarse=small_coarse,
+        weld_rough=weld_rough,
+        weld_y_bounds=weld_y_bounds,
+        small_half=small_half,
+        scratch_resp=scratch_resp,
+        scratch_ridge31=scratch_ridge31,
+        scratch_hp5=scratch_hp5,
+        scratch_raw_norm=scratch_raw_norm,
+        scratch_col_strip_frac=scratch_col_strip_frac,
+        scratch_y_bounds=scratch_y_bounds,
+    )
+
+
+def _anomaly_contour_boxes(anomalies: list[dict] | tuple[dict, ...]) -> list[tuple[float, float, float, float]]:
+    boxes: list[tuple[float, float, float, float]] = []
+    for item in anomalies or ():
+        for poly in item.get("contours") or ():
+            if not poly:
+                continue
+            xs = [float(p[0]) for p in poly]
+            ys = [float(p[1]) for p in poly]
+            if xs and ys:
+                boxes.append((min(xs), min(ys), max(xs), max(ys)))
+    return boxes
+
+
+def _paint_band_coverage(
+    top_disp: float,
+    bottom_disp: float,
+    paint_boxes: list[tuple[float, float, float, float]],
+    out_width: int,
+) -> float:
+    """Fraction of the circumference covered by white_paint boxes overlapping [top_disp, bottom_disp]."""
+    if not paint_boxes or out_width <= 0:
+        return 0.0
+    covered = np.zeros(out_width, dtype=bool)
+    band_h = max(1.0, bottom_disp - top_disp)
+    for pl, pt, pr, pb in paint_boxes:
+        ih = min(bottom_disp, pb) - max(top_disp, pt)
+        if ih <= 0.15 * min(band_h, max(1.0, pb - pt)):
+            continue
+        x1 = max(0, int(np.floor(pl)))
+        x2 = min(out_width, int(np.ceil(pr)))
+        if x2 > x1:
+            covered[x1:x2] = True
+    return float(covered.mean())
+
+
+def detect_weld_defects(
+    canonical: np.ndarray,
+    holes: list[dict] | tuple[dict, ...],
+    out_width: int,
+    out_height: int,
+    cut_x: int,
+    *,
+    features: SurfaceFeatureCache | None = None,
+    paint_anomalies: list[dict] | tuple[dict, ...] = (),
+    confidence: float | None = None,
+) -> list[dict]:
+    """Detect circumferential butt-weld joints (`焊接`) spanning the pipe circumference."""
+    if features is None:
+        features = prepare_surface_features(canonical)
+    if features is None:
+        return []
+    conf = WELD_CONFIDENCE if confidence is None else float(confidence)
+    small = features.small_coarse
+    rough = features.weld_rough
+    sh, sw = small.shape  # 2500 x 384
+
+    hmask = _rasterize_hole_mask(holes, out_width, out_height, cut_x, sw, sh, dilate_native_px=26)
+    if not holes:
+        hmask |= _dark_bore_fallback_mask(small, dilate_small_px=6)
+    valid = hmask == 0
+
+    y_min, y_max = features.weld_y_bounds
+    y_lo = max(y_min + 18, int(sh * 0.02))
+    y_hi = min(y_max - 15, int(sh * 0.98))
+    if y_hi <= y_lo + 60:
+        return []
+
+    n_sec = 16
+    sec_w = sw // n_sec
+    rough_v = np.where(valid, rough, 0.0)
+    cnt_v = valid.astype(np.float32)
+    r_sec_sum = rough_v.reshape(sh, n_sec, sec_w).sum(axis=2)
+    c_sec_sum = cnt_v.reshape(sh, n_sec, sec_w).sum(axis=2)
+
+    win_h = 36
+    r_band = cv2.blur(r_sec_sum, (1, win_h), borderType=cv2.BORDER_REPLICATE)
+    c_band = cv2.blur(c_sec_sum, (1, win_h), borderType=cv2.BORDER_REPLICATE)
+    sec_score = r_band / np.maximum(c_band, 0.5)
+
+    wall_base = float(np.median(sec_score[y_lo:y_hi, :]))
+    wall_bright = float(np.median(small[y_lo:y_hi, :]))
+    exp_scale = 110.0 / float(np.clip(wall_bright, 55.0, 175.0))
+
+    # Gentle vertical waviness tolerance (+/-54 native px) across the 16 angular sectors
+    sec_flex = cv2.dilate(sec_score, np.ones((37, 1), np.float32))
+    q25_flex = np.sort(sec_flex, axis=1)[:, 4]  # >= 12/16 (75%) sectors exceed this
+    q50_raw = np.median(sec_score, axis=1)
+
+    q25_norm = q25_flex * exp_scale
+    ratio_profile = q25_flex / max(wall_base, 6.0)
+
+    # Require sustained axial thickness (>= 42 native px of rough rows in >= 75% of sectors)
+    # so thin horizontal cut_mark lines cannot mimic a wide circumferential weld bead.
+    row_sec = r_sec_sum / np.maximum(c_sec_sum, 1.0)
+    rough_row_hit = (row_sec * exp_scale >= max(24.0, wall_base * exp_scale * 1.9)).astype(np.float32)
+    thick_sec = cv2.blur(rough_row_hit, (1, 56), borderType=cv2.BORDER_REPLICATE) * 56.0
+    thick_flex = cv2.dilate(thick_sec, np.ones((37, 1), np.float32))
+    thick_q25 = np.sort(thick_flex, axis=1)[:, 4]
+
+    valid_rows = (
+        (q25_norm >= 27.0)
+        & (ratio_profile >= 2.25)
+        & (q50_raw * exp_scale >= 23.0)
+        & (thick_q25 >= 14.0)
+    )
+    valid_rows[:y_lo] = False
+    valid_rows[y_hi:] = False
+    if not valid_rows.any():
+        return []
+
+    bands: list[list[int]] = []
+    in_band = False
+    start = 0
+    for y in range(sh):
+        if valid_rows[y] and not in_band:
+            in_band = True
+            start = y
+        elif not valid_rows[y] and in_band:
+            in_band = False
+            bands.append([start, y])
+    if in_band:
+        bands.append([start, sh])
+
+    merged_bands: list[list[int]] = []
+    for s, e in bands:
+        if merged_bands and s - merged_bands[-1][1] <= 45:
+            merged_bands[-1][1] = e
+        else:
+            merged_bands.append([s, e])
+
+    row_fine = np.median(row_sec, axis=1)
+    row_fine = cv2.GaussianBlur(row_fine.reshape(-1, 1), (1, 11), 0).ravel()
+    paint_boxes = _anomaly_contour_boxes(paint_anomalies)
+    sy = out_height / WORK_HEIGHT
+
+    anomalies: list[dict] = []
+    for s, e in merged_bands:
+        y_center = s + int(np.argmax(q25_norm[s:e]))
+        peak_val = float(q25_norm[y_center])
+        peak_ratio = float(ratio_profile[y_center])
+        lo_s = max(y_lo, min(s, y_center - 45))
+        hi_s = min(y_hi, max(e, y_center + 45))
+        row_peak = float(row_fine[lo_s:hi_s].max())
+        row_thr = wall_base + 0.45 * max(0.0, row_peak - wall_base)
+        y_fine_pk = lo_s + int(np.argmax(row_fine[lo_s:hi_s]))
+        top_s = y_fine_pk
+        while top_s > lo_s and row_fine[top_s - 1] >= row_thr:
+            top_s -= 1
+        bot_s = y_fine_pk + 1
+        while bot_s < hi_s and row_fine[bot_s] >= row_thr:
+            bot_s += 1
+        top_nat = max(0.0, (top_s - 8) * PAINT_SCALE_Y)
+        bot_nat = min(float(WORK_HEIGHT), (bot_s + 8) * PAINT_SCALE_Y)
+        if bot_nat - top_nat < 90.0:
+            mid = 0.5 * (top_nat + bot_nat)
+            top_nat = max(0.0, mid - 45.0)
+            bot_nat = min(float(WORK_HEIGHT), mid + 45.0)
+        if paint_boxes and _paint_band_coverage(top_nat * sy, bot_nat * sy, paint_boxes, out_width) >= 0.50:
+            continue
+        z = 0.16 * (peak_val - 25.0) + 0.9 * (peak_ratio - 2.1)
+        score = min(0.99, max(0.0, float(1.0 / (1.0 + np.exp(-z)))))
+        if score >= conf:
+            anomalies.append(
+                _working_box_to_display_anomaly(
+                    "weld", 0.0, top_nat, float(WORK_WIDTH), bot_nat, score,
+                    out_width, out_height, cut_x,
+                ),
+            )
+    return anomalies
+
+
+def detect_scratch_defects(
+    canonical: np.ndarray,
+    holes: list[dict] | tuple[dict, ...],
+    weld_anomalies: list[dict] | tuple[dict, ...],
+    out_width: int,
+    out_height: int,
+    cut_x: int,
+    *,
+    features: SurfaceFeatureCache | None = None,
+    paint_anomalies: list[dict] | tuple[dict, ...] = (),
+    confidence: float | None = None,
+) -> list[dict]:
+    """Detect localized bright metallic scratches (`划痕`) while suppressing holes, welds, and ERW strips."""
+    if features is None:
+        features = prepare_surface_features(canonical)
+    if features is None:
+        return []
+    conf = SCRATCH_CONFIDENCE if confidence is None else float(confidence)
+    small = features.small_half
+    sh, sw = small.shape  # 3750 x 576
+    spad = 48
+
+    hmask = _rasterize_hole_mask(holes, out_width, out_height, cut_x, sw, sh, dilate_native_px=14)
+    if not holes:
+        hmask |= _dark_bore_fallback_mask(small, dilate_small_px=8)
+
+    resp_clean = features.scratch_resp.copy()
+    resp_clean[hmask > 0] = 0.0
+    y_min, y_max = features.scratch_y_bounds
+    resp_clean[:max(25, y_min), :] = 0.0
+    resp_clean[min(sh - 20, y_max):, :] = 0.0
+
+    # Exclude weld bands and their immediate grinding/heat-affected halos (+/-210 native px)
+    for w_item in weld_anomalies or ():
+        ys_w = [float(pt[1]) for poly in (w_item.get("contours") or ()) for pt in poly]
+        if ys_w:
+            wy1 = max(0, int(min(ys_w) * sh / out_height) - 105)
+            wy2 = min(sh, int(max(ys_w) * sh / out_height) + 105)
+            resp_clean[wy1:wy2, :] = 0.0
+
+    bw = (resp_clean >= 24.0).astype(np.uint8)
+    if not bw.any():
+        return []
+
+    bw_w = cv2.copyMakeBorder(bw, 0, 0, 0, spad, cv2.BORDER_WRAP)
+    resp_w = cv2.copyMakeBorder(resp_clean, 0, 0, 0, spad, cv2.BORDER_WRAP)
+    r31_w = cv2.copyMakeBorder(features.scratch_ridge31, 0, 0, 0, spad, cv2.BORDER_WRAP)
+    hp_w = cv2.copyMakeBorder(features.scratch_hp5, 0, 0, 0, spad, cv2.BORDER_WRAP)
+    raw_w = cv2.copyMakeBorder(features.scratch_raw_norm, 0, 0, 0, spad, cv2.BORDER_WRAP)
+
+    # Tight vertical closing (6x10 native px) keeps gouges intact without merging isolated dust specks
+    bw_c = cv2.morphologyEx(bw_w, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 5)))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(bw_c, connectivity=8)
+
+    raw_boxes: list[tuple[float, float, float, float, float]] = []
+    col_strip_frac = features.scratch_col_strip_frac
+
+    for k in range(1, num):
+        x, y, w, h, _ = stats[k]
+        if x >= sw:
+            continue
+        nw, nh = w * 2, h * 2
+        if nh < 76:
+            continue
+        sub = (labels[y:y + h, x:x + w] == k) & (bw_w[y:y + h, x:x + w] > 0)
+        if not sub.any():
+            continue
+        row_hits = sub.any(axis=1)
+        if float(row_hits.mean()) < 0.72:
+            continue
+
+        xs_c = np.arange(x, x + w) % sw
+        if float(col_strip_frac[xs_c].mean()) >= 0.44:
+            continue
+
+        vals = resp_w[y:y + h, x:x + w][sub]
+        r31 = r31_w[y:y + h, x:x + w][sub]
+        hpv = hp_w[y:y + h, x:x + w][sub]
+        rawv = raw_w[y:y + h, x:x + w][sub]
+
+        peak = float(vals.max())
+        p85 = float(np.percentile(vals, 85))
+        r31_90 = float(np.percentile(r31, 90))
+        r31_m = float(r31.max())
+        hp90 = float(np.percentile(hpv, 90))
+        raw95 = float(np.percentile(rawv, 95))
+        energy = float(np.maximum(0.0, vals - 18.0).sum())
+        core_area = int(sub.sum()) * 4
+
+        ys_p, xs_p = np.where(sub)
+        if len(ys_p) >= 10:
+            cov = np.cov(xs_p.astype(np.float32), ys_p.astype(np.float32))
+            eigvals = np.linalg.eigvalsh(cov)
+            elong = float(np.sqrt(max(eigvals[1], 1.0) / max(eigvals[0], 0.5)))
+        else:
+            elong = nh / max(1.0, nw)
+        if elong < 2.6:
+            continue
+
+        if (
+            peak < 75.0
+            or p85 < 48.0
+            or r31_90 < 36.0
+            or r31_m < 74.0
+            or hp90 < 11.5
+            or raw95 < 165.0
+            or core_area < 950
+            or energy < 5500.0
+        ):
+            continue
+
+        z = (
+            0.055 * (peak - 74.0)
+            + 0.050 * (p85 - 48.0)
+            + 0.035 * (r31_m - 74.0)
+            + 0.120 * (hp90 - 11.5)
+            + 0.00015 * (energy - 6000.0)
+        )
+        score = min(0.99, max(0.0, float(1.0 / (1.0 + np.exp(-z)))))
+        if score >= conf:
+            pad_x, pad_y = 14.0, 16.0
+            left = x * 2.0 - pad_x
+            right = (x + w) * 2.0 + pad_x
+            top = max(0.0, y * 2.0 - pad_y)
+            bottom = min(float(WORK_HEIGHT), (y + h) * 2.0 + pad_y)
+            raw_boxes.append((left, top, right, bottom, score))
+
+    if not raw_boxes:
+        return []
+
+    merged = merge_periodic_regions(raw_boxes, float(WORK_WIDTH), x_gap=24.0, y_gap=48.0)
+    if len(merged) > 32:
+        merged = sorted(merged, key=lambda item: -item[4])[:32]
+        merged.sort(key=lambda item: (item[1], item[0]))
+
+    anomalies = [
+        _working_box_to_display_anomaly(
+            "scratch", left, top, right, bottom, score,
+            out_width, out_height, cut_x,
+        )
+        for left, top, right, bottom, score in merged
+    ]
+
+    paint_boxes = _anomaly_contour_boxes(paint_anomalies)
+    if not paint_boxes:
+        return anomalies
+
+    kept: list[dict] = []
+    for item in anomalies:
+        s_boxes = _anomaly_contour_boxes([item])
+        overlaps_paint = False
+        for sl, st, sr, sb in s_boxes:
+            s_area = max(1.0, (sr - sl) * (sb - st))
+            for pl, pt, pr, pb in paint_boxes:
+                iw = max(0.0, min(sr, pr) - max(sl, pl))
+                ih = max(0.0, min(sb, pb) - max(st, pt))
+                if iw * ih >= 0.35 * s_area:
+                    overlaps_paint = True
+                    break
+            if overlaps_paint:
+                break
+        if not overlaps_paint:
+            kept.append(item)
+    return kept
+
+
+def suppress_weld_overlap_cuts(
+    detail_anomalies: list[dict],
+    weld_anomalies: list[dict] | tuple[dict, ...],
+) -> list[dict]:
+    """Suppress `cut_mark` fragments that lie inside a confirmed circumferential `weld` band."""
+    if not detail_anomalies or not weld_anomalies:
+        return detail_anomalies
+    weld_ys: list[tuple[float, float]] = []
+    for item in weld_anomalies:
+        ys = [float(pt[1]) for poly in (item.get("contours") or ()) for pt in poly]
+        if ys:
+            weld_ys.append((min(ys) - 24.0, max(ys) + 24.0))
+    if not weld_ys:
+        return detail_anomalies
+    kept: list[dict] = []
+    for item in detail_anomalies:
+        if item.get("kind") == "cut_mark":
+            ys = [float(pt[1]) for poly in (item.get("contours") or ()) for pt in poly]
+            if ys:
+                ct, cb = min(ys), max(ys)
+                ch = max(1.0, cb - ct)
+                if any(max(0.0, min(cb, wb) - max(ct, wt)) >= 0.70 * ch for wt, wb in weld_ys):
+                    continue
         kept.append(item)
     return kept

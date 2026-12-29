@@ -29,9 +29,13 @@ from .pipeline import (
 from .surface_defects import (
     SurfaceDefectBundle,
     detect_detail_defects,
+    detect_scratch_defects,
+    detect_weld_defects,
     detect_white_paint,
     load_surface_bundle,
+    prepare_surface_features,
     suppress_paint_blob_slugs,
+    suppress_weld_overlap_cuts,
 )
 
 LOG = logging.getLogger(__name__)
@@ -147,7 +151,7 @@ def infer(
         if image is None or image.shape != (height, width):
             raise HTTPException(400, "PNG could not be decoded")
     anomalies: list[dict] = []
-    paint_future = None
+    aux_future = None
     try:
         has_aux = surface_bundle is not None and (
             surface_bundle.detail_runner is not None or surface_bundle.paint_runner is not None
@@ -155,16 +159,29 @@ def infer(
         if has_aux:
             padded = prepare_canonical_padded(image, cut_x)
             canonical = padded[:, :WORK_WIDTH]
+
+            def _run_cpu_aux():
+                features = prepare_surface_features(canonical)
+                paint = (
+                    detect_white_paint(
+                        canonical,
+                        surface_bundle.paint_runner,
+                        width,
+                        height,
+                        cut_x,
+                        small=features.small_coarse if features is not None else None,
+                    )
+                    if surface_bundle.paint_runner is not None
+                    else []
+                )
+                return features, paint
+
+            surface_features = None
             paint_anomalies: list[dict] = []
-            if surface_bundle.paint_runner is not None:
-                if aux_executor is not None:
-                    paint_future = aux_executor.submit(
-                        detect_white_paint, canonical, surface_bundle.paint_runner, width, height, cut_x,
-                    )
-                else:
-                    paint_anomalies = detect_white_paint(
-                        canonical, surface_bundle.paint_runner, width, height, cut_x,
-                    )
+            if aux_executor is not None:
+                aux_future = aux_executor.submit(_run_cpu_aux)
+            else:
+                surface_features, paint_anomalies = _run_cpu_aux()
             # Surface analysis needs the unfiltered mask evidence to distinguish
             # retained slugs from open holes. Count holes only after that step.
             holes = segment_padded(padded, width, height, cut_x, runner, threshold=CANDIDATE_CONFIDENCE)
@@ -173,13 +190,33 @@ def infer(
                 if surface_bundle.detail_runner is not None
                 else []
             )
-            if paint_future is not None:
-                paint_anomalies = paint_future.result()
-                paint_future = None
+            if aux_future is not None:
+                surface_features, paint_anomalies = aux_future.result()
+                aux_future = None
+            weld_anomalies = detect_weld_defects(
+                canonical,
+                holes,
+                width,
+                height,
+                cut_x,
+                features=surface_features,
+                paint_anomalies=paint_anomalies,
+            )
+            scratch_anomalies = detect_scratch_defects(
+                canonical,
+                holes,
+                weld_anomalies,
+                width,
+                height,
+                cut_x,
+                features=surface_features,
+                paint_anomalies=paint_anomalies,
+            )
             detail_anomalies = suppress_paint_blob_slugs(
                 detail_anomalies, paint_anomalies, canonical, width, height, cut_x,
             )
-            anomalies = detail_anomalies + paint_anomalies
+            detail_anomalies = suppress_weld_overlap_cuts(detail_anomalies, weld_anomalies)
+            anomalies = detail_anomalies + paint_anomalies + weld_anomalies + scratch_anomalies
         else:
             holes = segment(image, cut_x, runner, threshold=CANDIDATE_CONFIDENCE)
     except MaskBudgetExceeded as exc:
@@ -188,9 +225,9 @@ def infer(
         LOG.exception("%s inference failed", backend)
         raise HTTPException(500, f"{backend} inference failed: {exc}") from exc
     finally:
-        if paint_future is not None and not paint_future.done() and not paint_future.cancel():
+        if aux_future is not None and not aux_future.done() and not aux_future.cancel():
             try:
-                paint_future.exception()
+                aux_future.exception()
             except Exception:
                 pass
     result = {

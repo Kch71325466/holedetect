@@ -20,7 +20,7 @@ import numpy as np
 _TOLERANCES = {
     'max_rotation_deg': (180, 0, 180),
     'max_axial_pct': (5, 0, 25),
-    'position_pct': (0.5, 0.01, 5),
+    'position_pct': (1.0, 0.01, 5),
     'size_pct': (35, 0, 100),
     'shape_iou': (0.55, 0, 1),
 }
@@ -28,11 +28,13 @@ _EPS = 1e-10
 _MIN_ANCHOR_SCORE = 0.35
 _MAX_HOLES = 32
 _MAX_ANOMALIES = 64
-_SURFACE_DEFECT_KINDS = ('slug_retained', 'white_paint', 'cut_mark')
+_SURFACE_DEFECT_KINDS = ('slug_retained', 'white_paint', 'cut_mark', 'scratch', 'weld')
 _SURFACE_DEFECT_LABELS = {
     'slug_retained': '孔皮未脱落',
     'white_paint': '白漆字',
     'cut_mark': '切割痕迹',
+    'scratch': '划痕',
+    'weld': '焊接',
 }
 _HOLE_DEFECT_KINDS = ('missing', 'extra', 'shifted', 'size', 'shape')
 

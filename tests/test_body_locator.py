@@ -40,6 +40,27 @@ class BodyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             loc._decode(np.zeros(loc.VALUES))
 
+    def test_rtx_runner_pads_partial_tail_batch(self):
+        from inference_service.backends import RtxRunner
+        seen = []
+        class FakeRtx(RtxRunner):
+            batch_size = 4
+            def __init__(self):
+                pass
+            def __call__(self, x):
+                seen.append(x.shape)
+                n = len(x)
+                boxes = np.zeros((n, 2, 4), np.float32)
+                boxes[:, 1] = [320, 320, 160, 500]
+                scores = np.tile(np.array([.05, .95], np.float32), (n, 1))
+                coeff = np.ones((n, 2, 1), np.float16)
+                return boxes, scores, coeff, np.ones((n, 1, 160, 160), np.float16)
+        runner = BodyRunner.__new__(BodyRunner)
+        runner.runner = FakeRtx()
+        result = np.frombuffer(runner.predict(bytes(640*640*5)), dtype='<f4').reshape(5, loc.VALUES)
+        self.assertEqual(seen, [(4, 3, 640, 640), (4, 3, 640, 640)])
+        self.assertAlmostEqual(float(result[4, 4]), 0.95, places=5)
+
     def test_profile_remap_and_weak_edge(self):
         camera = CameraCalibration(640, 1152, 224, 1824, 0)
         result = np.ones((1, loc.VALUES), np.float32)

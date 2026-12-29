@@ -161,14 +161,18 @@
     slug_retained: "孔皮未脱落",
     white_paint: "白漆字",
     cut_mark: "切割痕迹",
+    scratch: "划痕",
+    weld: "焊接",
   };
   const surfaceDefectPalette = {
     slug_retained: { stroke: "#ff9f43", fill: "#ff9f4338", label: "#ffc078", badge: "slug", short: "孔皮" },
     white_paint: { stroke: "#e066ff", fill: "#e066ff28", label: "#f0abfc", badge: "paint", short: "白漆" },
     cut_mark: { stroke: "#ff4d6d", fill: "#ff4d6d30", label: "#ff8fa3", badge: "cut", short: "切痕" },
+    scratch: { stroke: "#22d3ee", fill: "#22d3ee2e", label: "#67e8f9", badge: "scratch", short: "划痕" },
+    weld: { stroke: "#fbbf24", fill: "#fbbf2430", label: "#fde68a", badge: "weld", short: "焊接" },
   };
   function isWideSurfaceFinding(finding) {
-    return Boolean(finding && (finding.kind === "white_paint" || finding.kind === "cut_mark"));
+    return Boolean(finding && (finding.kind === "white_paint" || finding.kind === "cut_mark" || finding.kind === "weld"));
   }
   const reviewSuspectNames = {
     extra: "疑似多孔",
@@ -3051,7 +3055,7 @@
       } else if (!enabled) {
         classifyHintEl.textContent = "已关闭自动分类；新采集的钢管将直接平铺保存在根目录，已有分类历史仍可正常查看。";
       } else if (mode === "status_defect") {
-        classifyHintEl.textContent = "“不通过”将按漏孔、多孔、白漆字等细类建子目录，多项异常归入「多项异常」；修改从下一根生效。";
+        classifyHintEl.textContent = "“不通过”将按漏孔、多孔、白漆字、划痕、焊接等细类建子目录，多项异常归入「多项异常」；修改从下一根生效。";
       } else {
         classifyHintEl.textContent = "检测完成后自动归入「通过 / 不通过」目录，修改从下一根生效。";
       }

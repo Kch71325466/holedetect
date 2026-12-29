@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
-from inference_service import app as service, backends, surface_defects
+from inference_service import app as service, backends, body, surface_defects
 
 
 class WorkerStartupTests(unittest.IsolatedAsyncioTestCase):
@@ -74,12 +74,15 @@ class WorkerStartupTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CacheTests(unittest.TestCase):
-    def test_2080_ti_uses_both_sm75_engines(self):
+    def test_2080_ti_uses_all_sm75_engines(self):
         devices = [(0, 'NVIDIA GeForce RTX 2080 Ti', 7, 5)]
         with patch.object(backends, '_probe_cuda_devices', return_value=(13000, devices)):
-            for default, sm75 in [(backends.ENGINE_NAME, backends.ENGINE_NAME_SM75),
-                                  (surface_defects.DETAIL_ENGINE_NAME, surface_defects.DETAIL_ENGINE_NAME_SM75)]:
-                path, index, _ = backends.select_tensorrt_engine(service.DEFAULT_MODEL_DIR, default, sm75)
+            for model_dir, default, sm75 in [
+                (service.DEFAULT_MODEL_DIR, backends.ENGINE_NAME, backends.ENGINE_NAME_SM75),
+                (service.DEFAULT_MODEL_DIR, surface_defects.DETAIL_ENGINE_NAME, surface_defects.DETAIL_ENGINE_NAME_SM75),
+                (body.MODEL_DIR, body.ENGINE_NAME, body.ENGINE_NAME_SM75),
+            ]:
+                path, index, _ = backends.select_tensorrt_engine(model_dir, default, sm75)
                 self.assertTrue(path.name.endswith('_sm75.engine'))
                 self.assertEqual(index, 0)
 

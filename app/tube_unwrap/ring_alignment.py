@@ -9,7 +9,7 @@ from typing import Sequence
 import cv2
 import numpy as np
 
-from .geometry import BodyGeometry, CameraCalibration, _row_profiles, source_coordinates
+from .geometry import BodyGeometry, CameraCalibration, _axial_trend, _row_profiles, source_coordinates
 
 
 AUTO_RING_CALIBRATION_ID = "auto-ring-v1"
@@ -22,6 +22,32 @@ _MIN_PAIR_CORRELATION = 0.25
 # Tolerances within which a matching-direction calibrated recipe is kept untouched.
 _RECIPE_MAX_DELTA_DIFF_PX = 18.0
 _RECIPE_MAX_PERSPECTIVE_DIFF = 0.026
+
+
+def _guarded_centers(left: np.ndarray, right: np.ndarray, sigma: int) -> np.ndarray:
+    """Track the tube axis while rejecting local one-sided flank dropouts."""
+    raw_center = (left + right) * np.float32(0.5)
+    width = right - left
+    expected_w = _axial_trend(width, 0.75, radius=max(16, len(width) // 4), full_end_window=True)
+    err = np.abs(width - expected_w)
+    if float(err.max()) <= 3.0:
+        return raw_center
+    tol = max(4.0, 0.006 * float(np.median(expected_w)))
+    reliable = err <= tol
+    idx = np.arange(len(width))
+    if reliable.mean() >= 0.35:
+        clean = np.interp(idx, idx[reliable], raw_center[reliable]).astype(np.float32)
+    else:
+        clean = raw_center.astype(np.float32, copy=False)
+    prior = cv2.GaussianBlur(clean[:, None], (1, 5 * sigma + 1), sigma).ravel()
+    radius = expected_w * np.float32(0.5)
+    left_center = left + radius
+    right_center = right - radius
+    left_weight = 1.0 / (1.0 + ((left_center - prior) * np.float32(0.5)) ** 4)
+    right_weight = 1.0 / (1.0 + ((right_center - prior) * np.float32(0.5)) ** 4)
+    guarded = (left_center * left_weight + right_center * right_weight) / (left_weight + right_weight)
+    blend = np.clip((err - np.float32(3.0)) / np.float32(3.0), np.float32(0.0), np.float32(1.0))
+    return (raw_center * (np.float32(1.0) - blend) + guarded * blend).astype(np.float32)
 
 
 @dataclass(frozen=True)
@@ -79,7 +105,11 @@ class ProjectionReference:
         if not .85 <= median / self.diameters[index] <= 1.15:
             return False
         deviation = np.abs(widths / median - 1)
-        return bool(np.mean(deviation > .025) > .07 or np.mean(deviation > .06) > .01)
+        return bool(
+            abs(median / self.diameters[index] - 1) > .025
+            or np.mean(deviation > .025) > .07
+            or np.mean(deviation > .06) > .01
+        )
 
     def accepts_texture(self, body: BodyGeometry, original: BodyGeometry, index: int) -> bool:
         """Keep independent edge measurements, including a short overlit tip."""
@@ -142,10 +172,11 @@ class ProjectionReference:
 
         corrected = []
         for body, diameter, section in zip(bodies, self.diameters, sections, strict=True):
-            centers = (body.left[section] + body.right[section]) * .5
-            # Smooth only the silhouette centre over about 1% of the scan.
+            # Smooth only the silhouette centre over about 1% of the scan, while
+            # down-weighting any single flank that jumps inward onto an interior mark.
             # No hole centres, template positions or previous verdicts enter this fit.
-            sigma = max(2, 2 * round(len(centers) * .005))
+            sigma = max(2, 2 * round((section.stop - section.start) * .005))
+            centers = _guarded_centers(body.left[section], body.right[section], sigma)
             trend = cv2.GaussianBlur(centers.astype(np.float32)[:, None], (1, 5*sigma + 1), sigma).ravel()
             axis = np.interp(np.arange(len(body.left)), np.arange(section.start, section.stop), trend).astype(np.float32)
             radius = np.full_like(axis, diameter / 2)
