@@ -1,7 +1,7 @@
 {
   "enabled": true,
-  "device_id": "",
-  "device_name": "",
+  "device_id": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput\\TokenEnums\\MMAudioOut\\{0.0.0.00000000}.{0b15bef9-3c16-438e-89cb-e2d975575d3a}",
+  "device_name": "耳机 (Realtek(R) Audio)",
   "volume": 100,
   "rate": 1
 }

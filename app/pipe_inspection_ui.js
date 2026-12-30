@@ -4,6 +4,7 @@
   const root = document.getElementById("inspectionView");
   if (!root) return;
 
+  const { isAdmin, consoleFetch } = window.consoleBus;
   const byId = (id) => document.getElementById(id);
   const workspace = byId("inspectionWorkspace");
   const inspectionTabDot = byId("inspectionTabDot");
@@ -34,8 +35,21 @@
 
   // History review banner controls
   const historyBanner = byId("pipeHistoryBanner");
+  const historyBannerTag = byId("pipeHistoryBannerTag");
   const historyBannerText = byId("pipeHistoryBannerText");
   const historyBannerMeta = byId("pipeHistoryBannerMeta");
+  const replayBar = byId("pipeHistoryReplayBar");
+  const replaySize = byId("pipeHistoryReplaySize");
+  const replayBtn = byId("pipeHistoryReplayBtn");
+  const replayHint = byId("pipeHistoryReplayHint");
+  const replaySwitch = byId("pipeHistoryReplaySwitch");
+  const originalBtn = byId("pipeHistoryOriginalBtn");
+  const trialBtn = byId("pipeHistoryTrialBtn");
+  const applyReplayBtn = byId("pipeHistoryApplyReplayBtn");
+  const applyDialog = byId("pipeHistoryApplyDialog");
+  const applyConfirm = byId("pipeHistoryApplyConfirm");
+  const applyCancel = byId("pipeHistoryApplyCancel");
+  const historyLimitsHint = byId("pipeHistoryLimitsHint");
   const historyPrevBtn = byId("pipeHistoryPrevBtn");
   const historyNextBtn = byId("pipeHistoryNextBtn");
   const historyOpenFolderBtn = byId("pipeHistoryOpenFolderBtn");
@@ -74,6 +88,7 @@
   const backend = byId("pipeInferenceBackend");
   const toggle = byId("pipeInspectionToggle");
   const form = byId("pipeTemplateForm");
+  const templateLink = byId("pipeTemplateLink");
   const limits = byId("pipeInspectionLimits");
   const status = byId("pipeInspectionStatus");
   const verdict = byId("pipeVerdict");
@@ -83,6 +98,7 @@
   const verdictActionNote = byId("pipeVerdictActionNote");
   const verdictSourceBadge = byId("pipeVerdictSourceBadge");
   const lineState = byId("pipeLineState");
+  const lineHint = byId("pipeLineHint");
   const outputPathEl = byId("pipeOutputPath");
   const storageModeTag = byId("pipeStorageModeTag");
   const chooseOutputBtn = byId("pipeChooseOutputBtn");
@@ -274,6 +290,7 @@
   let historyMode = false;
   let selectedHistoryId = "";
   let historyRecord = null;
+  let replayPending = null;
   let historyLoading = false;
   let historyDetailError = "";
   let historyDetailController = null;
@@ -329,8 +346,16 @@
     return historyMode ? (historyRecord?.pipe_id || selectedHistoryId) : livePipeId;
   }
 
+  function displayedHistory() {
+    return historyRecord?.showReplay ? historyRecord.replay : historyRecord;
+  }
+
+  function resultSource() {
+    return historyRecord?.showReplay ? "调试" : historyMode ? "历史" : "本次";
+  }
+
   function activeResult() {
-    return historyMode ? (historyRecord?.result || null) : liveResult;
+    return historyMode ? (displayedHistory()?.result || null) : liveResult;
   }
 
   function activeDims() {
@@ -361,7 +386,7 @@
   }
 
   async function readJson(path, options) {
-    const response = await fetch(path, options);
+    const response = await consoleFetch(path, options);
     let data = {};
     try { data = await response.json(); } catch { data = {}; }
     if (!response.ok || data.ok === false) throw new Error(data.error || "检测服务暂不可用");
@@ -570,6 +595,7 @@
     return Boolean(
       historyMode &&
       historyRecord &&
+      !historyRecord.showReplay &&
       !historyLoading &&
       !historyDetailError &&
       historyRecord.has_image &&
@@ -578,6 +604,7 @@
   }
 
   function historyEnrollDisabledReason() {
+    if (historyRecord?.showReplay) return "调试结果不归档，请切回原记录后录入模板";
     if (settings?.enabled) return "请先停止流水线检测后再录入模板";
     if (sampleCapture?.active) return "正在等待采集样管，请先完成或取消采集";
     if (historyLoading) return "正在读取历史检测记录";
@@ -603,17 +630,21 @@
       !historyMode && Boolean(livePipeId) && livePipeId === sampleCapture?.pipe_id;
 
     if (active) {
+      if (enrollSection.dataset.state !== "waiting") enrollSection.open = true;
       enrollSection.dataset.state = "waiting";
       enrollStateBadge.textContent = "等待样管过线";
       enrollStateBadge.dataset.tone = "waiting";
       enrollStateBadge.hidden = false;
       sampleCaptureBox.hidden = false;
       sampleCaptureBox.dataset.tone = "waiting";
-      sampleBoxTitle.textContent = "等待合格样管过线…";
-      sampleBoxDetail.textContent = "四台相机已进入光电触发等待，请送入一根合格样管；生成展开图后将自动停采并显示供确认。";
+      sampleBoxTitle.textContent = sampleCapture.calibrating ? "圆管标定采集中…" : "等待合格样管过线…";
+      sampleBoxDetail.textContent = sampleCapture.calibrating
+        ? "达到指定组数会自动停采。取消采集会保留本轮已采集的数据。"
+        : "四台相机已进入光电触发等待，请送入一根合格样管；生成展开图后将自动停采并显示供确认。";
       sampleRetryBtn.hidden = true;
       sampleCancelBtn.textContent = "取消采集";
     } else if (statusKind === "failed") {
+      if (enrollSection.dataset.state !== "failed") enrollSection.open = true;
       enrollSection.dataset.state = "failed";
       enrollStateBadge.textContent = "采集未完成";
       enrollStateBadge.dataset.tone = "error";
@@ -641,6 +672,7 @@
     if (!nextSample || typeof nextSample !== "object") return;
     sampleCapture = {
       active: Boolean(nextSample.active),
+      calibrating: Boolean(nextSample.calibrating),
       status: String(nextSample.status || (nextSample.active ? "waiting" : "idle")),
       pipe_id: String(nextSample.pipe_id || ""),
       error: String(nextSample.error || ""),
@@ -662,6 +694,7 @@
 
   function openEnrollForm(target) {
     if (!target) return;
+    enrollSection.open = true;
     deleteConfirm.hidden = true;
     enrollTarget = target;
     if (target.source === "history") {
@@ -669,7 +702,7 @@
       enrollSourceTag.textContent = "历史记录";
       enrollSourceId.textContent = target.pipeId;
       enrollSourceId.title = target.pipeId;
-      enrollSourceNote.textContent = "将使用该历史批次的展开图与标定信息建立模板，原历史记录不受影响。";
+      enrollSourceNote.textContent = "请确认样管合格。联动标定时可用旧批次的四路原图重新展开，不修改原记录。";
       enrollSourceNote.hidden = false;
       recaptureSampleBtn.hidden = true;
     } else if (target.captured) {
@@ -677,7 +710,7 @@
       enrollSourceTag.textContent = "已采新样管";
       enrollSourceId.textContent = target.pipeId;
       enrollSourceId.title = target.pipeId;
-      enrollSourceNote.textContent = "已自动停止采集，请确认展开图清晰完整后命名保存；不满意可点击重新采集。";
+      enrollSourceNote.textContent = "已停止采集。请确认样管合格、展开完整，再选择标定联动方式。";
       enrollSourceNote.hidden = false;
       recaptureSampleBtn.hidden = false;
     } else {
@@ -698,18 +731,181 @@
     }
   }
 
+  function readTolerances() {
+    return Object.fromEntries(Array.from(new FormData(limits), ([key, value]) =>
+      [key, Number(value) / (key === "shape_iou" ? 100 : 1)]));
+  }
+
+  function updateReplaySizes(spec) {
+    if (!spec) return;
+    const key = `${spec.width}x${spec.height}`;
+    if (replaySize.dataset.current === key) return;
+    const selected = replaySize.value;
+    replaySize.dataset.current = key;
+    replaySize.replaceChildren(new Option(`当前 ${spec.width} × ${spec.height}`, ""));
+    for (const { label, width, height } of spec.presets || []) {
+      const value = `${width}x${height}`;
+      if (value !== key) replaySize.add(new Option(`${label} ${width} × ${height}`, value));
+    }
+    if (Array.from(replaySize.options).some((o) => o.value === selected)) replaySize.value = selected;
+    updateReplayControls();
+  }
+
+  function updateReplayControls() {
+    replayBar.hidden = !isAdmin() || !historyRecord;
+    if (replayBar.hidden) return;
+    const { replay, showReplay, replay_blocked: unavailable } = historyRecord;
+    const template = templateSummary();
+    const blocked = unavailable || settings?.error || (
+      (settings?.enabled || sampleCapture?.active || captureMode === "acquisition") ? "请先停止流水线和采集" :
+      settings?.recording ? "请先完成模板录入" : !template ? "请先选择检测模板" : ""
+    );
+    replaySize.disabled = replayBtn.disabled = Boolean(blocked || busy || historyDeleting);
+    replayBtn.textContent = replayPending === historyRecord ? "正在展开并检测…" : "重新展开并检测";
+    replaySwitch.hidden = !replay;
+    let hint = template?.builtin ? "使用默认调试模板，不覆盖原记录" : "使用右侧模板和公差，无需保存公差，不覆盖原记录";
+    let changed = false;
+    if (replay) {
+      const { result, unwrap_ms, tolerances } = replay;
+      const label = (name, res) => {
+        const count = res.hole_count != null ? ` ${res.hole_count} 孔` : "";
+        return `${name} · ${statusLabels[res.status] || "未知"}${count}`;
+      };
+      originalBtn.textContent = label("原记录", historyRecord.result);
+      trialBtn.textContent = label("调试结果", result);
+      originalBtn.title = historyRecord.result.reason || "";
+      trialBtn.title = result.reason || "";
+      originalBtn.setAttribute("aria-pressed", String(!showReplay));
+      trialBtn.setAttribute("aria-pressed", String(Boolean(showReplay)));
+      const size = replaySize.value || replaySize.dataset.current;
+      changed = result.template_id !== template?.id || (size && size !== `${result.width}x${result.height}`) ||
+        (!template?.builtin && Object.entries(readTolerances()).some(([key, value]) => value !== tolerances[key]));
+      hint = changed ? "参数已改动，请重新展开并检测" : `展开 ${Math.round(unwrap_ms)} ms · 仅本次预览`;
+    }
+    const incomplete = showReplay && (replay.result.failure_kind === "error" || replay.result.hole_count == null);
+    const warning = blocked || historyRecord.replayError || (incomplete ? `未完成检测，不能覆盖：${replay.result.reason}` : "");
+    applyReplayBtn.hidden = !showReplay;
+    applyReplayBtn.disabled = !showReplay || busy || historyDeleting || image.hidden || viewMode === "template" ||
+      Boolean(warning || changed || !replay?.replay_id);
+    replayHint.dataset.warn = String(!replayPending && Boolean(warning || changed));
+    replayHint.textContent = replayPending
+      ? (replayPending === historyRecord ? `正在用「${template?.name}」处理四路原图…` : "正在调试其他批次…")
+      : warning || hint;
+  }
+
+  function showHistoryTrial(show) {
+    if (!historyRecord?.replay) return;
+    historyRecord.showReplay = show;
+    closeEnrollForm();
+    if (pendingDeleteSource === "banner") closeHistoryDeleteConfirm();
+    if (viewMode === "template" || (viewMode === "compare" && !canOpenCompareMode())) setViewMode("current");
+    renderCurrentSurface({ preservePosition: true });
+  }
+
+  async function replayHistory() {
+    const source = historyRecord;
+    if (!isAdmin() || !source || replayBtn.disabled || replayPending) return;
+    if (!limits.checkValidity()) {
+      limits.closest("details").open = true;
+      limits.reportValidity();
+      return;
+    }
+    const [width, height] = replaySize.value.split("x").map(Number);
+    const request = {
+      folder_name: source.folder_name, captured_at: source.captured_at,
+      unwrap_size: replaySize.value ? { width, height } : undefined,
+      tolerances: templateSummary()?.builtin ? undefined : readTolerances(),
+    };
+    replayPending = source;
+    source.replayError = "";
+    busy = true;
+    updateControls();
+    try {
+      const data = await api("/history/replay", request);
+      // Navigation or a change of output directory invalidates even a same-named batch.
+      if (!isAdmin() || historyRecord !== source) return;
+      source.replay = data.replay;
+      showHistoryTrial(true);
+    } catch (err) {
+      if (historyRecord === source) {
+        source.replayError = `调试失败：${err.message}`;
+        notifyToast("重新展开并检测失败", err.message, "error");
+      }
+    } finally {
+      replayPending = null;
+      busy = false;
+      updateControls();
+    }
+  }
+
+  function promptApplyReplay() {
+    if (applyReplayBtn.disabled || !historyRecord?.showReplay) return;
+    const { replay, result, pipe_id } = historyRecord;
+    const describe = (field, res) => {
+      const parts = [statusLabels[res.status], res.template_name && `模板「${res.template_name}」`,
+        res.hole_count != null && `${res.hole_count} 孔`, res.width && res.height && `${res.width} × ${res.height}`];
+      field.textContent = parts.filter(Boolean).join(" · ");
+      field.dataset.status = res.status;
+    };
+    byId("pipeHistoryApplyBatch").textContent = pipe_id;
+    describe(byId("pipeHistoryApplyOld"), result);
+    describe(byId("pipeHistoryApplyNew"), replay.result);
+    applyDialog.dataset.replayId = replay.replay_id;
+    applyDialog.showModal();
+  }
+
+  async function applyHistoryReplay() {
+    const source = historyRecord;
+    if (busy) return;
+    if (!source?.showReplay || source.replay.replay_id !== applyDialog.dataset.replayId || applyReplayBtn.disabled) {
+      applyDialog.close();
+      notifyToast("未覆盖原判定", "当前记录或调试参数已变化，请重新核对。", "warn");
+      return;
+    }
+    busy = applyConfirm.disabled = applyCancel.disabled = true;
+    applyConfirm.textContent = "正在覆盖…";
+    applyDialog.oncancel = (event) => event.preventDefault();
+    updateControls();
+    try {
+      const { record } = await api("/history/replay/apply", {
+        folder_name: source.folder_name, replay_id: source.replay.replay_id, confirmed: true,
+      });
+      if (historyRecord === source) {
+        historyRecord = record;
+        selectedHistoryId = record.folder_name;
+        renderCurrentSurface({ preservePosition: true });
+      }
+      void refreshHistory({ silent: true, forceRender: true });
+      window.dispatchEvent(new CustomEvent("inspection:history-updated", { detail: { pipe_id: record.pipe_id } }));
+      void window.consoleBus?.pollStateNow?.();
+      notifyToast("已覆盖原判定", `${record.pipe_id} · ${statusLabels[record.result.status]}，原记录已备份至批次目录。`);
+    } catch (err) {
+      notifyToast("覆盖原判定失败", err.message, "error");
+    } finally {
+      busy = applyConfirm.disabled = applyCancel.disabled = false;
+      applyConfirm.textContent = "确认覆盖";
+      applyDialog.oncancel = null;
+      applyDialog.close();
+      updateControls();
+    }
+  }
+
   function updateHistoryBanner() {
     historyModeBadge.dataset.mode = historyMode ? "history" : "live";
-    historyModeBadge.textContent = historyMode ? "历史回看" : "实时跟踪";
+    historyModeBadge.textContent = historyRecord?.showReplay ? "参数调试" : historyMode ? "历史回看" : "实时跟踪";
     historyReturnLiveBtn.hidden = !historyMode;
     historyReturnLiveBtn.textContent = "返回实时检测";
 
     historyBanner.hidden = !historyMode;
     verdictSourceBadge.hidden = !historyMode;
+    historyLimitsHint.hidden = !historyMode || Boolean(templateSummary()?.builtin);
     if (!historyMode) return;
 
+    updateReplayControls();
+    historyBannerTag.textContent = historyModeBadge.textContent;
+    verdictSourceBadge.textContent = historyRecord?.showReplay ? "调试结果" : "历史记录";
     const pid = activePipeId();
-    const res = historyRecord?.result;
+    const res = activeResult();
     const summaryItem = historyItems.find((item) => item.folder_name === selectedHistoryId);
     historyBannerText.textContent = pid || selectedHistoryId;
 
@@ -717,18 +913,22 @@
     const captured = historyRecord?.captured_at || summaryItem?.captured_at;
     if (captured) metaParts.push(formatTimestamp(captured));
     const catDir = historyRecord?.category_dir || summaryItem?.category_dir;
-    if (catDir) metaParts.push(`归类「${catDir}」`);
+    if (historyRecord?.showReplay) metaParts.push("仅预览，不计入统计");
+    else {
+      if (res?.replay_override) metaParts.push("已用调试结果覆盖");
+      if (isAdmin() && catDir) metaParts.push(`归类「${catDir}」`);
+    }
     const tname = res?.template_name || summaryItem?.template_name;
     if (tname) metaParts.push(`模板「${tname}」`);
     const bname = res?.backend || summaryItem?.backend;
-    if (bname) metaParts.push(backendLabels[bname] || bname);
+    if (isAdmin() && bname) metaParts.push(backendLabels[bname] || bname);
     historyBannerMeta.textContent = metaParts.join(" · ");
 
     const idx = historyItems.findIndex((item) => item.folder_name === selectedHistoryId);
     historyPrevBtn.disabled = idx <= 0;
     historyNextBtn.disabled = idx < 0 || idx >= historyItems.length - 1;
     historyOpenFolderBtn.disabled = !selectedHistoryId || historyDeleting;
-    historyDeleteBtn.disabled = !selectedHistoryId || historyDeleting;
+    historyDeleteBtn.disabled = !selectedHistoryId || historyDeleting || Boolean(historyRecord?.showReplay) || Boolean(replayPending);
     historyBackToLiveBtn.textContent = "返回实时检测";
   }
 
@@ -739,12 +939,15 @@
       historyMode ? historyRecord?.folder_name : livePipeId,
       historyMode ? historyRecord?.captured_at : liveCapturedAt, ready,
       historyMode ? historyRecord?.training_label : "");
+    if (historyRecord?.showReplay) trainingBtn.title = "请切回原记录后保存训练样本";
   }
 
   function updateControls() {
     updateTrainingButton();
     const sampleWaiting = Boolean(sampleCapture?.active);
     const locked = !settings || settings.enabled || busy || settings?.recording || sampleWaiting;
+    byId("roundOpen").disabled = !isAdmin() || (locked && !sampleCapture?.calibrating);
+    byId("roundOpen").title = settings?.enabled ? "请先停止流水线检测" : "单独标定、连续采集或同步录入圆管模板";
     const hasTemplate = Boolean(settings?.active_template);
     const isDebug = Boolean(templateSummary()?.builtin);
     const hasCurrentImage = !image.hidden;
@@ -756,10 +959,11 @@
       (viewMode === "compare" && (hasCurrentImage || hasTemplateImg));
     const res = activeResult();
 
-    select.disabled = backend.disabled = locked;
+    select.disabled = locked || (!isAdmin() && !settings.templates.some(t => !t.builtin));
+    backend.disabled = locked || !isAdmin();
     viewTemplateBtn.disabled = !canOpenTemplateMode() || busy;
     compareTemplateBtn.disabled = !canOpenCompareMode() || busy;
-    compareTemplateBtn.textContent = historyMode ? "对比历史" : "对比本次";
+    compareTemplateBtn.textContent = historyRecord?.showReplay ? "对比调试图" : `对比${resultSource()}`;
     debugTemplateHint.hidden = !isDebug;
     deleteTemplateBtn.disabled = confirmDeleteBtn.disabled = locked || !hasTemplate || isDebug;
     deleteTemplateBtn.title = isDebug ? "内置调试模板不可删除" : "";
@@ -771,7 +975,7 @@
       form.reset();
     }
 
-    for (const control of limits.elements) control.disabled = locked || isDebug;
+    for (const control of limits.elements) control.disabled = locked || isDebug || !settings.tolerances || !hasTemplate;
     const formTargetReady = isEnrollTargetValid();
     if (!form.hidden && enrollTarget && !formTargetReady && !busy) {
       // Keep the form disabled until image finishes loading if target matches current pipe,
@@ -794,7 +998,7 @@
       }
     }
     for (const button of zoomButtons) button.disabled = !canZoom;
-    if (currentTabBtn) currentTabBtn.textContent = historyMode ? "历史检测" : "本次检测";
+    if (currentTabBtn) currentTabBtn.textContent = historyRecord?.showReplay ? "调试结果" : `${resultSource()}检测`;
 
     for (const button of modeButtons) {
       const mode = button.dataset.viewMode;
@@ -840,7 +1044,18 @@
         : "将该历史记录直接录入为检测模板";
     }
 
-    toggle.disabled = !hasTemplate || busy || Boolean(settings?.recording) || sampleWaiting;
+    const needsProductionTemplate = !isAdmin() && (!hasTemplate || isDebug);
+    // Even an administrator's debug run must remain stoppable after the console locks.
+    toggle.disabled = settings?.enabled ? busy : locked || !hasTemplate || needsProductionTemplate;
+    if (sampleWaiting) {
+      lineHint.textContent = "请送入一根合格样管，或在「模板录入」中取消采集。";
+    } else if (settings?.enabled) {
+      lineHint.textContent = isDebug ? "正在使用调试模板，请勿投入生产。" : "更换模板前，请先停止流水线检测。";
+    } else if (settings && needsProductionTemplate) {
+      lineHint.textContent = select.options.length > 1 ? "请先选择本批钢管的生产模板。" : "暂无生产模板，请展开「模板录入」添加样管。";
+    } else {
+      lineHint.textContent = "开启后自动连接相机，等待钢管通过。";
+    }
     toggle.textContent = settings?.enabled ? "停止流水线检测" : "开启流水线检测";
     toggle.setAttribute("aria-pressed", String(Boolean(settings?.enabled)));
 
@@ -869,21 +1084,23 @@
         imageMeta.textContent = "未选择模板";
       }
     } else if (viewMode === "compare") {
-      viewerTitle.textContent = historyMode ? "模板与历史记录对比" : "模板与本次分割对比";
+      viewerTitle.textContent = `模板与${resultSource()}分割对比`;
       let tmplLabel = "未选择模板";
       if (templateDetail) tmplLabel = `模板「${templateDetail.name}」(${templateDetail.hole_count} 孔)`;
       else if (tmplSummary) tmplLabel = `模板「${tmplSummary.name}」(${tmplSummary.hole_count} 孔)`;
       else if (missingTmpl) tmplLabel = `原模板「${missingTmpl}」(已删除)`;
-      const prefix = historyMode ? "历史" : "本次";
+      const prefix = resultSource();
       const curLabel = pid ? `${prefix} ${pid}${res?.hole_count != null ? ` (${res.hole_count} 孔)` : ""}` : "暂无展开图";
       imageMeta.textContent = `${tmplLabel}  ⇄  ${curLabel}`;
     } else {
-      viewerTitle.textContent = historyMode ? "历史检测展开图" : "钢管展开图";
+      viewerTitle.textContent = historyRecord?.showReplay ? "调试展开图" : historyMode ? "历史检测展开图" : "钢管展开图";
       const parts = [];
       if (pid) parts.push(pid);
-      if (dims) parts.push(`${dims.width} × ${dims.height}`);
+      if (isAdmin() && dims) parts.push(`${dims.width} × ${dims.height}`);
+      if (activeResult()?.round_calibration_label) parts.push(activeResult().round_calibration_label);
       if (historyMode && historyRecord?.captured_at) parts.push(formatTimestamp(historyRecord.captured_at));
-      imageMeta.textContent = parts.join(" · ");
+      // History already carries its ID and time in the review banner.
+      imageMeta.textContent = historyMode && !isAdmin() ? "" : parts.join(" · ");
     }
 
     if (templateDetail) {
@@ -903,7 +1120,7 @@
     templatePaneTitle.title = templatePaneTitle.textContent;
     templatePaneMeta.title = templatePaneMeta.textContent;
 
-    currentPaneTitle.textContent = historyMode ? "历史分割" : "本次分割";
+    currentPaneTitle.textContent = `${resultSource()}分割`;
     const verdictTag = res?.pipe_id === pid && statusLabels[res.status] ? ` · ${statusLabels[res.status]}` : "";
     currentPaneMeta.textContent = pid ? `${pid}${verdictTag}` : "等待采图";
     currentPaneMeta.title = currentPaneMeta.textContent;
@@ -913,16 +1130,26 @@
     settings = next;
     if (typeof mode === "string" && mode) captureMode = mode;
     if (nextSampleCapture !== undefined) applySampleCaptureState(nextSampleCapture);
+    const previousLink = templateLink.value;
+    while (templateLink.options.length > 2) templateLink.remove(2);
+    for (const profile of settings.round_profiles || []) {
+      templateLink.add(new Option(`关联已有标定：${profile.name}`, profile.id));
+    }
+    if ([...templateLink.options].some(o => o.value === previousLink)) templateLink.value = previousLink;
     select.replaceChildren(new Option("请选择模板", ""));
+    select.options[0].disabled = !isAdmin();
     for (const template of settings.templates) {
-      const label = template.builtin ? `${template.name} · 全部非法` : `${template.name} · ${template.hole_count} 孔`;
+      if (!isAdmin() && template.builtin) continue;
+      const plan = settings.round_profiles?.find(p => p.id === template.round_profile_id);
+      const linked = plan ? ` · ${plan.name}` : template.has_round_calibration ? " · 圆管标定" : "";
+      const label = template.builtin ? `${template.name} · 全部非法` : `${template.name} · ${template.hole_count} 孔${linked}`;
       select.add(new Option(label, template.id));
     }
-    select.value = settings.active_template;
+    select.value = !isAdmin() && templateSummary()?.builtin ? "" : settings.active_template;
     backend.value = settings.backend;
     // This package starts one verified inference backend per session.
     for (const option of backend.options) option.disabled = option.value !== settings.backend;
-    for (const [key, value] of Object.entries(settings.tolerances)) {
+    for (const [key, value] of Object.entries(settings.tolerances || {})) {
       const input = limits.elements.namedItem(key);
       if (input) input.value = key === "shape_iou" ? Math.round(value * 1000) / 10 : value;
     }
@@ -972,7 +1199,7 @@
       const timeTag = historyMode && historyRecord?.captured_at ? formatTimestamp(historyRecord.captured_at) : "";
       const tmplTag = res.template_name ? `模板 ${res.template_name}` : "";
       const offImage = res.pipe_id && res.pipe_id !== pid ? res.pipe_id : "";
-      detail = [timeTag, offImage, tmplTag, found, res.reason, transform, timing].filter(Boolean).join(" · ");
+      detail = [timeTag, offImage, tmplTag, found, res.reason, ...(isAdmin() ? [transform, timing] : [])].filter(Boolean).join(" · ");
     }
 
     if (!title && busy) title = busyLabel || "正在更新检测设置";
@@ -997,7 +1224,9 @@
     }
     if (!title && settings) {
       title = settings.enabled ? "等待下一根钢管" : "等待检测";
-      if (templateSummary()?.builtin) {
+      if (!isAdmin()) {
+        detail = settings.enabled ? "钢管通过后，判定结果将显示在这里。" : "开启检测后，系统会自动判定每根钢管。";
+      } else if (templateSummary()?.builtin) {
         detail = "调试模式下，检出任何孔洞或表面异常均判为不通过。";
       } else if (!settings.active_template) {
         detail = "点击右侧「采集新样管」直接采集一根合格样管，或选择左侧历史记录录入模板。";
@@ -1016,6 +1245,7 @@
         : fallbackActionFor(diagnostic, activeErr || res?.reason);
       verdictActionText.textContent = actionMsg;
       const inLatestStreak =
+        !historyRecord?.showReplay &&
         diagnostic === "mismatch" &&
         latestMismatchStreak >= 2 &&
         (!historyMode || latestMismatchFolders.has(selectedHistoryId));
@@ -1430,13 +1660,13 @@
         return;
       }
       compareDrawer.hidden = false;
-      compareDrawerTitle.textContent = historyMode ? "历史检测孔洞明细" : "本次检测孔洞明细";
+      compareDrawerTitle.textContent = `${resultSource()}检测孔洞明细`;
       compareDrawerSummary.textContent = `${summaryCounts} · 点击行定位`;
     } else {
       // Compare mode
       if (!findings.length) {
         compareDrawer.hidden = false;
-        compareDrawerTitle.textContent = historyMode ? "模板与历史孔洞对比" : "模板与本次孔洞对比";
+        compareDrawerTitle.textContent = `模板与${resultSource()}孔洞对比`;
         if (res?.failure_kind === "review" || isMismatch) {
           const legacyHint = res.hole_count > 0 ? "（该旧记录未保存分割轮廓）" : "";
           const prefix = isMismatch ? "模板不匹配" : "无法可靠判定";
@@ -1449,7 +1679,7 @@
         return;
       }
       compareDrawer.hidden = false;
-      compareDrawerTitle.textContent = historyMode ? "模板与历史孔洞逐孔对比" : "模板与本次孔洞逐孔对比";
+      compareDrawerTitle.textContent = `模板与${resultSource()}孔洞逐孔对比`;
       compareDrawerSummary.textContent = `${summaryCounts} · 点击行同步定位`;
     }
 
@@ -1548,7 +1778,7 @@
         templatePlaceholder.querySelector("p").textContent = "该历史记录对应的原模板图像已不存在；仍可在右侧与下方查看检测结果及孔洞明细。";
       } else {
         templatePlaceholder.querySelector("strong").textContent = "未选择模板";
-        templatePlaceholder.querySelector("p").textContent = "请先录入或在右侧选择一个检测模板。";
+        templatePlaceholder.querySelector("p").textContent = "请在右侧选择检测模板。";
       }
       updateViewerHeader();
       renderCompareTable();
@@ -1680,18 +1910,30 @@
     updateControls();
   }
 
-  function renderCurrentSurface() {
+  function renderCurrentSurface({ preservePosition = false } = {}) {
     selectedCompareKey = "";
     compareDrawer.open = false;
-    if (viewMode !== "template") resetZoom();
+    // Keep the same part of a long tube in view when alternating original and trial.
+    const keep = preservePosition && !image.hidden;
+    const x = keep ? scroll.scrollLeft / Math.max(1, scroll.scrollWidth - scroll.clientWidth) : 0;
+    const y = keep ? scroll.scrollTop / Math.max(1, scroll.scrollHeight - scroll.clientHeight) : 0;
+    if (!keep && viewMode !== "template") resetZoom();
     if (historyMode) {
       if (historyLoading) {
         loadDisplayImage("", "正在读取历史检测记录", selectedHistoryId);
       } else if (historyDetailError) {
         loadDisplayImage("", "历史检测记录读取失败", historyDetailError);
       } else if (historyRecord) {
-        if (historyRecord.has_image && historyRecord.image_url) {
-          loadDisplayImage(historyRecord.image_url, "正在加载历史展开图", historyRecord.pipe_id);
+        const source = displayedHistory();
+        if (source.image_url) {
+          loadDisplayImage(source.image_url, `正在加载${resultSource()}展开图`, historyRecord.pipe_id);
+          if (keep && image.hidden) {
+            const token = imageLoadToken;
+            image.addEventListener("load", () => {
+              if (token !== imageLoadToken) return;
+              scroll.scrollTo(x * (scroll.scrollWidth - scroll.clientWidth), y * (scroll.scrollHeight - scroll.clientHeight));
+            }, { once: true });
+          }
         } else {
           loadDisplayImage(
             "",
@@ -1715,20 +1957,14 @@
         loadDisplayImage(
           "",
           "等待合格样管过线",
-          "四路光电触发采集已就绪，请送入一根合格样管；生成展开图后将自动停采并进入模板命名。",
+          "请送入一根合格样管，采集完成后自动停采。",
         );
-      } else if (settings && !settings.active_template) {
-        loadDisplayImage(
-          "",
-          "未选择检测模板",
-          "可选择默认调试模板，或通过采集样管、历史记录录入生产模板。",
-        );
+      } else if (settings?.enabled) {
+        loadDisplayImage("", "等待钢管通过", "采集完成后，这里会显示钢管展开图。");
+      } else if (settings && (!settings.active_template || (!isAdmin() && templateSummary()?.builtin))) {
+        loadDisplayImage("", "未选择检测模板", isAdmin() ? "请选择或录入检测模板。" : lineHint.textContent);
       } else {
-        loadDisplayImage(
-          "",
-          "暂无展开图",
-          "点击“开启流水线检测”自动开始检测，点击“采集新样管”可录入新模板，也可点击左侧历史记录查看或设为模板。",
-        );
+        loadDisplayImage("", "暂无展开图", "确认右侧模板后，点击「开启流水线检测」。");
       }
     }
     updateViewerHeader();
@@ -1789,7 +2025,7 @@
   }
 
   function setHistoryBatchMode(enabled) {
-    historyBatchMode = Boolean(enabled);
+    historyBatchMode = isAdmin() && Boolean(enabled);
     if (!historyBatchMode) {
       selectedBatchIds.clear();
       if (pendingDeleteSource === "panel") closeHistoryDeleteConfirm();
@@ -2014,7 +2250,7 @@
       pill.textContent = historyPillLabels[pillClass];
       topRight.appendChild(pill);
 
-      if (!historyBatchMode) {
+      if (isAdmin() && !historyBatchMode) {
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "history-card-delete-btn";
@@ -2367,6 +2603,7 @@
     try {
       const data = await api(path, body);
       showSettings(data.state, data.mode, data.sample_capture);
+      if (!historyMode && !livePipeId) renderCurrentSurface();
       if (data.warning) notifyToast("检测范围提示", data.warning, "warn");
       if ((path === "/enabled" || path.startsWith("/sample-capture/")) && window.consoleBus?.pollStateNow) {
         void window.consoleBus.pollStateNow();
@@ -2501,7 +2738,7 @@
     if (!changed && !liveRetryImage && !fromSampleCapture) return;
 
     const expectingSample = Boolean(
-      (
+      !sampleCapture?.calibrating && (
         sampleCapture?.active ||
         fromSampleCapture ||
         (sampleCapture?.status === "captured" && sampleCapture?.pipe_id === capture.pipe_id)
@@ -2597,7 +2834,9 @@
     if (serverState.mode && serverState.mode !== captureMode) {
       captureMode = serverState.mode;
       updateLineState();
+      updateReplayControls();
     }
+    if (isAdmin()) updateReplaySizes(serverState.unwrap_size);
     if ((sampleCapture?.active || settings?.enabled) && serverState.mode && serverState.mode !== "acquisition") {
       void syncInspectionState({ notifySampleOutcome: true });
     }
@@ -2701,8 +2940,9 @@
     canvas.hidden = true;
     placeholder.hidden = false;
     if (historyMode) {
-      placeholder.querySelector("strong").textContent = "历史展开图读取失败";
-      placeholder.querySelector("p").textContent = "该历史记录的 unwrapped.png 无法读取或已移动。";
+      placeholder.querySelector("strong").textContent = `${resultSource()}展开图读取失败`;
+      placeholder.querySelector("p").textContent = historyRecord?.showReplay
+        ? "调试预览已失效，请重新展开并检测。" : "该历史记录的 unwrapped.png 无法读取或已移动。";
     } else {
       liveRetryImage = true;
       placeholder.querySelector("strong").textContent = "展开图读取失败";
@@ -2785,6 +3025,14 @@
   historyPrevBtn.addEventListener("click", () => stepHistory(-1));
   historyNextBtn.addEventListener("click", () => stepHistory(1));
   historyOpenFolderBtn.addEventListener("click", () => void openHistoryFolder());
+  replayBtn.addEventListener("click", () => void replayHistory());
+  originalBtn.addEventListener("click", () => showHistoryTrial(false));
+  trialBtn.addEventListener("click", () => showHistoryTrial(true));
+  applyReplayBtn.addEventListener("click", promptApplyReplay);
+  applyCancel.addEventListener("click", () => applyDialog.close());
+  applyConfirm.addEventListener("click", () => void applyHistoryReplay());
+  replaySize.addEventListener("change", updateReplayControls);
+  limits.addEventListener("input", updateReplayControls);
   if (historyEnrollBtn) {
     historyEnrollBtn.addEventListener("click", () => {
       if (!canEnrollCurrentHistory() || settings?.enabled || busy || sampleCapture?.active) return;
@@ -2901,8 +3149,45 @@
   backend.addEventListener("change", () => change("/config", { backend: backend.value }));
   toggle.addEventListener("click", () => {
     const nextEnabled = !settings.enabled;
+    if (nextEnabled && !isAdmin()) {
+      enrollSection.open = false;
+      limits.closest("details").open = false;
+      if (historyMode) exitHistoryMode();
+      if (viewMode !== "current") setViewMode("current");
+    }
     const label = nextEnabled ? "正在启动触发采集与流水线" : "正在停止流水线检测";
     void change("/enabled", { enabled: nextEnabled }, label);
+  });
+  window.installRoundCalibration({
+    api, isAdmin,
+    sources() {
+      const choices = [];
+      const latest = window.consoleBus?.getServerState?.()?.latest_unwrapped;
+      if (latest?.pipe_id && !latest.pipe_id.startsWith("incomplete_")) {
+        choices.push({ pipe_id: latest.pipe_id, label: `当前样管 · ${latest.pipe_id}` });
+      }
+      for (const item of historyItems) {
+        if (item.complete === false || !item.folder_name || !item.pipe_id) continue;
+        const entry = { pipe_id: item.pipe_id, folder_name: item.folder_name, label: `历史 · ${item.pipe_id}` };
+        if (item.folder_name === selectedHistoryId) choices.unshift(entry);
+        else choices.push(entry);
+      }
+      return choices;
+    },
+    sync(data) {
+      showSettings(data.state, data.mode, data.sample_capture);
+      if (data.sample_capture?.calibrating) closeEnrollForm();
+      window.consoleBus?.pollStateNow?.();
+    },
+    saved(both) {
+      if (both) {
+        closeEnrollForm();
+        templateCache.clear();
+        setViewMode("template");
+        void ensureTemplateLoaded(true);
+      }
+      notifyToast("圆管标定已保存", both ? "已同步录入并切换到新模板。" : "可在模板录入中选择此标定方案。");
+    },
   });
   if (sampleCaptureBtn) {
     sampleCaptureBtn.addEventListener("click", () => void startSampleCapture());
@@ -2940,14 +3225,16 @@
     const payload = target.source === "history"
       ? { name, folder_name: target.folderName }
       : { name, pipe_id: target.pipeId };
+    payload.calibration = templateLink.value;
     if (await change("/templates", payload, "正在分割并录入模板")) {
       const created = templateSummary();
       closeEnrollForm();
+      if (!isAdmin()) enrollSection.open = false;
       templateCache.clear();
       notifyToast(
         "模板录入成功",
         created
-          ? `模板「${created.name}」（共 ${created.hole_count} 孔）已保存并设为当前检测模板。`
+          ? `模板「${created.name}」（共 ${created.hole_count} 孔）已保存并设为当前检测模板。${created.has_round_calibration ? "已保存圆管标定。" : ""}`
           : "新模板已保存并设为当前检测模板。",
         "success",
       );
@@ -2960,13 +3247,19 @@
         void refreshHistory({ silent: true });
         if (viewMode !== "current") void ensureTemplateLoaded(true);
       }
+    } else {
+      notifyToast("模板录入失败", error, "error");
     }
   });
-  limits.addEventListener("submit", (event) => {
+  limits.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const values = Object.fromEntries(Array.from(new FormData(limits), ([key, value]) =>
-      [key, Number(value) / (key === "shape_iou" ? 100 : 1)]));
-    void change("/config", { tolerances: values });
+    if (busy || limits.querySelector("button").disabled) return;
+    if (await change("/config", { tolerances: readTolerances() })) {
+      notifyToast("检测参数已保存", "下次开启流水线检测时使用新公差。", "success");
+      if (!isAdmin()) limits.closest("details").open = false;
+    } else {
+      notifyToast("公差未保存", error, "error");
+    }
   });
   if (chooseOutputBtn) {
     chooseOutputBtn.addEventListener("click", () => {
@@ -3240,7 +3533,7 @@
   }
 
   async function loadVoiceSettings({ refresh = false, silent = true } = {}) {
-    if (!voicePanel) return;
+    if (!isAdmin() || !voicePanel) return;
     voiceRefreshing = refresh;
     renderVoiceSettings();
     try {
@@ -3382,6 +3675,28 @@
       void selectHistoryRecord(folderName);
     });
   });
+  window.addEventListener("console:accesschange", () => {
+    enrollSection.open = isAdmin() || sampleCapture.active || !form.hidden;
+    if (isAdmin()) {
+      void loadVoiceSettings();
+      renderHistoryList();
+    } else {
+      // Neither trial results nor unfinished destructive actions belong on the line.
+      closeHistoryDeleteConfirm();
+      setHistoryBatchMode(false);
+      deleteConfirm.hidden = true;
+      limits.closest("details").open = false;
+      if (historyRecord) {
+        delete historyRecord.replay;
+        historyRecord.showReplay = false;
+      }
+      error = "";
+    }
+    root.querySelector(".inspection-sidebar").scrollTop = 0;
+    if (settings) showSettings(settings);
+    renderCurrentSurface();
+    void syncInspectionState();
+  });
   window.addEventListener("console:viewchange", (event) => {
     if (event.detail?.view === "inspection") {
       void refreshHistory({ silent: historyLoadedOnce });
@@ -3406,7 +3721,6 @@
   applyHistoryCollapsed();
   renderClassifyStorageSettings();
   renderVoiceSettings();
-  void loadVoiceSettings({ refresh: false, silent: true });
   api().then((data) => {
     showSettings(data.state, data.mode, data.sample_capture);
     renderCurrentSurface();

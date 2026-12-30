@@ -101,7 +101,7 @@ def _profile(pred, starts, height, camera):
     mid = rows[len(rows)//10:len(rows)*9//10]
     xl, xr = (float(np.median(side[mid])) for side in (left, right))
     center, radius = (xl+xr)/2, (xr-xl)/2
-    if not 0.55 * camera.radius <= radius <= 1.5 * camera.radius or xl < 5 or xr > WIDTH-6:
+    if not camera.supports_width(xr - xl) or xl < 5 or xr > WIDTH-6:
         raise ValueError('钢管宽度或位置与标定不符')
     xs = np.arange(round(xl)+16, round(xr)-15)
     section = np.ascontiguousarray(mask[:, xs].T)

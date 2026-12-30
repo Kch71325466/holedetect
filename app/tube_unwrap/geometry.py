@@ -19,6 +19,14 @@ class CameraCalibration:
     perspective: float = 0.09
     search_x: int = 32
     search_y: int = 54
+    round_diameters: tuple[float, ...] = ()
+
+    def supports_width(self, width: float) -> bool:
+        # A known thin size may seed a search below the legacy lower bound.
+        # This is NOT acceptance: the four refined views must still agree.
+        nominal = self.right - self.left
+        return (.55 * nominal <= width <= 1.50 * nominal
+                or (width < .55 * nominal and any(abs(width / d - 1) <= .06 for d in self.round_diameters)))
 
     def __post_init__(self) -> None:
         if not np.isfinite((self.left, self.right, self.top, self.bottom,
@@ -647,7 +655,7 @@ def locate_body_from_background(
     seed = replace(calibration, top=float(top), bottom=float(bottom), search_y=margin)
     ends = _recenter_from_ends(contrast, seed)
     adjusted = ends.calibration
-    if not .55 * calibration.radius <= adjusted.radius <= 1.5 * calibration.radius:
+    if not calibration.supports_width(2 * adjusted.radius):
         raise ValueError("Unsupported width in background segmentation")
     body = locate_body(contrast, adjusted)
     if not _covers_end_footprint(body, ends, margin):
@@ -739,7 +747,7 @@ def locate_body_from_texture(
         raise ValueError("Ambiguous textured spans in texture segmentation")
     _, xl, xr = candidates[0]
     est_width = float(xr - xl)
-    if not 0.55 * calibration.radius <= 0.5 * est_width <= 1.50 * calibration.radius:
+    if not calibration.supports_width(est_width):
         raise ValueError("Unsupported width in texture segmentation")
 
     span = min(
@@ -791,7 +799,7 @@ def locate_body_from_texture(
     med_left = float(np.median(left[rows]))
     med_right = float(np.median(right[rows]))
     med_width = med_right - med_left
-    if not 0.55 * (2.0 * calibration.radius) <= med_width <= 1.50 * (2.0 * calibration.radius):
+    if not calibration.supports_width(med_width):
         raise ValueError("Observed tube width is inconsistent with its calibration")
     widths = (right - left)[rows]
     if np.mean((0.8 * med_width <= widths) & (widths <= 1.2 * med_width)) < 0.95:

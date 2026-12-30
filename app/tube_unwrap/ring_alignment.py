@@ -21,6 +21,7 @@ _MIN_PAIR_CORRELATION = 0.25
 
 # Tolerances within which a matching-direction calibrated recipe is kept untouched.
 _RECIPE_MAX_DELTA_DIFF_PX = 18.0
+_REFERENCE_WIDTH_TOL = .025
 _RECIPE_MAX_PERSPECTIVE_DIFF = 0.026
 
 
@@ -106,7 +107,7 @@ class ProjectionReference:
             return False
         deviation = np.abs(widths / median - 1)
         return bool(
-            abs(median / self.diameters[index] - 1) > .025
+            abs(median / self.diameters[index] - 1) > _REFERENCE_WIDTH_TOL
             or np.mean(deviation > .025) > .07
             or np.mean(deviation > .06) > .01
         )
@@ -117,7 +118,7 @@ class ProjectionReference:
         if widths.size < 256 or not np.isfinite(widths).all():
             return False
         diameter = self.diameters[index]
-        if abs(float(np.median(widths)) / diameter - 1) > .025:
+        if abs(float(np.median(widths)) / diameter - 1) > _REFERENCE_WIDTH_TOL:
             return False
         if not self.unstable_sides(body, index):
             return True
@@ -137,6 +138,19 @@ class ProjectionReference:
                   for b, d in zip(bodies, self.diameters, strict=True)]
         return sum(abs(ratio - 1) <= .10 for ratio in ratios) >= 3
 
+    def accepts_ring(self, ring: RingAlignment) -> bool:
+        """Check the independent optical evidence before any blending can shrink its errors."""
+        ref_width = self.reference_width
+        if (not ring.ring_score >= _MIN_RING_SCORE
+                or not all(c >= _MIN_PAIR_CORRELATION for c in ring.pair_correlations)
+                or not abs(ring.perspective - self.perspective) <= _RECIPE_MAX_PERSPECTIVE_DIFF):
+            return False
+        # Compare each physical view, including the wrap from camera 3 to 0.
+        delta = (np.asarray(ring.phases) - self.phases + ref_width/2) % ref_width - ref_width/2
+        steps = (np.roll(self.phases, -1) - self.phases + ref_width/2) % ref_width - ref_width/2
+        return bool(np.all((steps * ring.direction > ref_width * .2) & (steps * ring.direction < ref_width * .3))
+                    and np.all(np.abs(delta) <= _RECIPE_MAX_DELTA_DIFF_PX))
+
     def apply(self, ring: RingAlignment, bodies: Sequence[BodyGeometry], ref_width: int,
               sensor_widths: Sequence[int]) -> tuple[tuple[BodyGeometry, ...], RingAlignment, list[float]] | None:
         """Use a fixed optical grid only when independent per-capture evidence agrees.
@@ -144,16 +158,7 @@ class ProjectionReference:
         Keep tracking the moving pipe axis. Width noise from a weak flank or a
         change between mask and gradient localization must not modulate its radius.
         """
-        if (not self.matches_grid(ref_width, sensor_widths)
-                or len(bodies) != 4 or not ring.ring_score >= _MIN_RING_SCORE
-                or not all(c >= _MIN_PAIR_CORRELATION for c in ring.pair_correlations)
-                or not abs(ring.perspective - self.perspective) <= _RECIPE_MAX_PERSPECTIVE_DIFF):
-            return None
-        # Compare each physical view, including the wrap from camera 3 to 0.
-        delta = (np.asarray(ring.phases) - self.phases + ref_width/2) % ref_width - ref_width/2
-        steps = (np.roll(self.phases, -1) - self.phases + ref_width/2) % ref_width - ref_width/2
-        if (not np.all((steps * ring.direction > ref_width * .2) & (steps * ring.direction < ref_width * .3))
-                or not np.all(np.abs(delta) <= _RECIPE_MAX_DELTA_DIFF_PX)):
+        if not self.matches_grid(ref_width, sensor_widths) or len(bodies) != 4 or not self.accepts_ring(ring):
             return None
         sections = []
         measured = []
@@ -164,7 +169,7 @@ class ProjectionReference:
             section = slice(lo, hi)
             widths = body.right[section] - body.left[section]
             median = float(np.median(widths))
-            if (not abs(median/diameter - 1) <= .025
+            if (not abs(median/diameter - 1) <= _REFERENCE_WIDTH_TOL
                     or np.mean(np.abs(widths/diameter - 1) <= .06) < .93):
                 return None
             measured.append(round(median, 2))

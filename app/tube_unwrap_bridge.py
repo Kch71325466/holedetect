@@ -10,7 +10,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -22,6 +22,7 @@ from tube_unwrap.geometry import (
     _side_boundary, _side_boundary_pass, _texture_activity_map,
 )
 from tube_unwrap.ring_alignment import ProjectionReference
+from tube_unwrap.round_calibration import RoundHistory
 from tube_unwrap.panorama_seam import PanoramaSeam, present_panorama
 from unwrap_output import CLIPPED_FACES_ID, OUTLINE_REVIEW_ID, OUTLINE_REVIEW_MESSAGE, OutputSizes
 
@@ -618,6 +619,7 @@ class TubeUnwrapBridge:
     """Build a per-capture recipe from fixed optical calibration and dynamic tube ends."""
 
     def __init__(self, recipe_path: Path | str = DEFAULT_RECIPE, *, localization_executor: ThreadPoolExecutor | None = None) -> None:
+        self.round_history: Callable[[], RoundHistory] | None = None
         self.recipe_path = Path(recipe_path)
         self.localization_executor = localization_executor
         self.config = json.loads(self.recipe_path.read_text(encoding="utf-8"))
@@ -662,8 +664,14 @@ class TubeUnwrapBridge:
         search_x = int(self.config.get("search_x", 100))
         search_y = int(self.config.get("search_y", 75))
         profile = self.config.get("nominal_phase_calibration")
+        sensor_widths = tuple(int(frame.shape[1]) for frame in frames)
+        station = self.projection_reference
+        history = ()
+        if station and self.round_history and station.matches_grid(grid.width, sensor_widths):
+            history = tuple((key, ref) for key, ref in self.round_history()
+                            if ref.id == station.id and ref.matches_grid(grid.width, sensor_widths))
         cameras: List[CameraCalibration] = []
-        for camera_config, frame, (top, bottom) in zip(self.config["cameras"], frames, bounds):
+        for slot, (camera_config, frame, (top, bottom)) in enumerate(zip(self.config["cameras"], frames, bounds)):
             frame_height = int(frame.shape[0])
             margin_y = min(int(top) - 4, frame_height - int(bottom) - 4)
             cam_search_y = min(search_y, margin_y) if margin_y >= 16 else search_y
@@ -676,11 +684,12 @@ class TubeUnwrapBridge:
                 perspective=perspective,
                 search_x=search_x,
                 search_y=cam_search_y,
+                round_diameters=tuple(ref.diameters[slot] for _, ref in history),
             ))
         return Recipe(
             cameras=tuple(cameras),
             input_shape=(nominal_height, width),
-            input_widths=tuple(int(frame.shape[1]) for frame in frames),
+            input_widths=sensor_widths,
             input_height_range=(minimum_height, nominal_height),
             width=out_w,
             height=out_h,
@@ -691,6 +700,7 @@ class TubeUnwrapBridge:
             hole_settings=HoleSettings(**self.config.get("hole_settings", {})),
             nominal_phase_calibration=PhaseCalibration(**profile) if profile is not None else None,
             projection_reference=self.projection_reference,
+            round_history=history,
         )
 
     def process_packets(self, packets: Dict[int, Any], *, output_size: tuple[int, int] | None = None) -> BridgeResult:
@@ -878,8 +888,20 @@ class TubeUnwrapBridge:
         messages = [result.message] if result.message else []
         if getattr(result, "projection_info", None):
             detail["projection"] = result.projection_info
-            if result.projection_info["applied"]:
-                messages.append("稳定标定")
+            strategy = result.projection_info.get("strategy")
+            if strategy == "history_blend":
+                count = len(result.projection_info["history_sources"])
+                label = f"圆管混合标定 · {count} 组样管 + 现场"
+            elif strategy == "station_checked":
+                label = "圆管工位标定 · 样管与现场一致"
+            elif strategy == "station_scaled":
+                label = "圆管混合标定 · 工位参考按实测管径缩放"
+            elif result.projection_info["applied"]:
+                label = "稳定标定"
+            else:
+                label = "圆管现场标定"
+            detail["projection"]["label"] = label
+            messages.append(label)
         if detail.get("fallback"):
             messages.append("主体定位已回退到传统算法")
         elif detail["mode"] != "classic":

@@ -19051,7 +19051,7 @@
       "surface_image": true
     }
   ],
-  "active_template": "builtin-debug",
+  "active_template": "128c18840b8f492d9d4f9b69671f827f",
   "backend": "tensorrt",
   "tolerances": {
     "max_rotation_deg": 180.0,
@@ -19065,5 +19065,36 @@
     "mode": "status",
     "group_by_date": true,
     "group_by_template": true
+  },
+  "round_profiles": {
+    "cal:station:station-1792-narrow-v1": {
+      "id": "cal:station:station-1792-narrow-v1",
+      "name": "1228 窄圆管工位基准",
+      "diameter_mm": null,
+      "method": "station",
+      "reference": {
+        "id": "station-1792-narrow-v1",
+        "raw_surface": true,
+        "reference_width": 1536,
+        "input_width": 1792,
+        "phases": [
+          1532.0,
+          1153.384993871915,
+          764.2708049872003,
+          367.82948833792415
+        ],
+        "perspective": 0.09231211483229265,
+        "diameters": [
+          442.2552,
+          436.7864,
+          468.1716,
+          460.795
+        ]
+      },
+      "sample_ids": [
+        "pipe_20261228_160243_896"
+      ],
+      "excluded": 0
+    }
   }
 }

@@ -29,7 +29,7 @@ import numpy as np
 
 from image_codec import create_unwrapped_image, encode_mono8_png, mono8_to_preview_bmp, write_encoded_png, write_mono8_png
 from unwrap_output import OutputSizes
-from pipe_inspection import ensure_training_dirs, iter_managed_batch_dirs, training_sample_label
+from pipe_inspection import RAW_CAMERA_FILES, ensure_training_dirs, iter_managed_batch_dirs, training_sample_label
 
 ROOT = Path(__file__).resolve().parent
 
@@ -2290,15 +2290,19 @@ class HikRobotService:
                 self._log("ERROR", "无法安排孔洞检测 %s: %s" % (info["pipe_id"], exc))
         return False
 
-    def update_archived_folder(self, pipe_id: str, old_folder: Path, new_folder: Path, category_dir: str = "") -> None:
+    def update_archived_folder(self, pipe_id: str, old_folder: Path, new_folder: Path, category_dir: str = "",
+                               *, revised_unwrapped: dict | None = None) -> None:
         new_folder = Path(new_folder)
         old_folder = Path(old_folder)
         new_unwrapped = new_folder / "unwrapped.png"
         with self.lock:
             if (
                 (self.latest_unwrapped_path and self.latest_unwrapped_path.parent == old_folder)
-                or self.latest_unwrapped_info.get("pipe_id") == pipe_id
+                or (revised_unwrapped is None and self.latest_unwrapped_info.get("pipe_id") == pipe_id)
             ):
+                if revised_unwrapped is not None:
+                    self._latest_png = None
+                    self.latest_unwrapped_info.update(revised_unwrapped)
                 if self.latest_unwrapped_path is not None:
                     self.latest_unwrapped_path = new_unwrapped
                 if self.latest_unwrapped_info:
@@ -2347,6 +2351,66 @@ class HikRobotService:
         if len({frame.height for frame in frames.values()}) != 1:
             return "四路拼接行数不一致，请检查行频及丢帧并重新采集"
         return ""
+
+    def _unwrap_packets(self, frames: Dict[int, FramePacket], output_size: tuple[int, int]):
+        """Build the panorama and its geometry together, for both capture and offline replay."""
+        if self.unwrap_bridge is None:
+            raise RuntimeError(self.unwrap_bridge_error or "钢管展开模块不可用")
+        result = self.unwrap_bridge.process_packets(frames, output_size=output_size)
+        if not result.ok or result.image is None:
+            raise RuntimeError("%s: %s" % (result.status, result.message))
+        height, width = result.image.shape
+        seam = getattr(result, "panorama_seam", None)
+        return result.image, {
+            "file": "",
+            "panorama_seam": asdict(seam) if seam is not None else None,
+            "phase_calibration_id": getattr(result, "phase_calibration_id", None),
+            "width": width,
+            "height": height,
+            "angle_order": list(CAMERA_ANGLES),
+            "algorithm": "tube_unwrap",
+            "algorithm_version": "0.2.1",
+            "body_localization": getattr(result, "body_localization", None),
+            "status": result.status,
+            "message": result.message,
+            "elapsed_ms": round(result.elapsed_ms, 2),
+            "hole_candidate_count": result.hole_count,
+            "camera_bounds": result.bounds,
+            "input_shapes": result.input_shapes,
+        }
+
+    def unwrap_history(self, folder: Path, unwrap_size: dict | None = None):
+        """Rebuild Mono8 packets without touching the cameras, live viewer or capture files."""
+        import cv2
+
+        if self.mode == "acquisition" or self.save_phase not in ("idle", "completed", "failed"):
+            raise RuntimeError("请先停止采集并等待归档完成，再调试历史记录")
+        size = self.unwrap_size
+        if unwrap_size is not None:
+            if not isinstance(unwrap_size, dict):
+                raise ValueError("调试展开尺寸格式错误")
+            size = self.output_sizes.validate(unwrap_size.get("width"), unwrap_size.get("height"))
+
+        frames = {}
+        for slot, name in enumerate(RAW_CAMERA_FILES):
+            path = folder / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"缺少有效原图 {name}，无法重新展开")
+            try:
+                raw = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+            except (OSError, cv2.error) as exc:
+                raise ValueError(f"无法读取原图 {name}，请检查文件是否损坏") from exc
+            if raw is None or raw.ndim != 2 or raw.dtype != np.uint8:
+                raise ValueError(f"原图 {name} 损坏或不是 8 位灰度图")
+            height, width = raw.shape
+            frames[slot] = FramePacket(slot, width, height, 0x01080001, raw.tobytes())  # Mono8
+            del raw
+        failure = self._capture_failure(frames, {})
+        if failure:
+            raise ValueError(failure)
+        with self._unwrap_lock:
+            image, info = self._unwrap_packets(frames, size)
+        return np.ascontiguousarray(image), info
 
     def _save_pipe(
         self,
@@ -2411,7 +2475,6 @@ class HikRobotService:
         inspection_queued = False
         try:
             try:
-                bridge_result = None
                 early_notified = False
                 with self._unwrap_lock:
                     add_timeline_event(timeline, "preview_pause_requested")
@@ -2419,45 +2482,13 @@ class HikRobotService:
                         add_timeline_event(timeline, "preview_paused")
                         unwrap_started = add_timeline_event(timeline, "unwrap_started")
                         unwrap_started_perf = time.perf_counter()
-                        if self.unwrap_bridge is None:
-                            raise RuntimeError(self.unwrap_bridge_error or "钢管展开模块不可用")
-                        bridge_result = self.unwrap_bridge.process_packets(frames, output_size=output_size)
-                        if not bridge_result.ok or bridge_result.image is None:
-                            raise RuntimeError("%s: %s" % (bridge_result.status, bridge_result.message))
+                        unwrapped_image, composite_record = self._unwrap_packets(frames, output_size)
                         unwrap_completed = add_timeline_event(timeline, "unwrap_completed")
                         timeline["durations_ms"]["unwrap_algorithm"] = round((time.perf_counter() - unwrap_started_perf) * 1000.0, 2)
-                    unwrapped_image = bridge_result.image
                     unwrapped_height, unwrapped_width = unwrapped_image.shape
                     unwrapped_path = folder / "unwrapped.png"
-                    seam = getattr(bridge_result, "panorama_seam", None)
-                    phase_calibration_id = getattr(bridge_result, "phase_calibration_id", None)
-                    bridge_status = bridge_result.status
-                    bridge_message = bridge_result.message
-                    body_localization = getattr(bridge_result, "body_localization", None)
-                    if bridge_message:
-                        self._log("INFO", f"{pipe_id} {bridge_message}")
-                    bridge_elapsed_ms = bridge_result.elapsed_ms
-                    bridge_hole_count = bridge_result.hole_count
-                    bridge_bounds = bridge_result.bounds
-                    bridge_input_shapes = bridge_result.input_shapes
-                    bridge_result = None
-                    composite_record = {
-                        "file": "",
-                        "panorama_seam": asdict(seam) if seam is not None else None,
-                        "phase_calibration_id": phase_calibration_id,
-                        "width": unwrapped_width,
-                        "height": unwrapped_height,
-                        "angle_order": [0, 90, 180, 270],
-                        "algorithm": "tube_unwrap",
-                        "algorithm_version": "0.2.1",
-                        "body_localization": body_localization,
-                        "status": bridge_status,
-                        "message": bridge_message,
-                        "elapsed_ms": round(bridge_elapsed_ms, 2),
-                        "hole_candidate_count": bridge_hole_count,
-                        "camera_bounds": bridge_bounds,
-                        "input_shapes": bridge_input_shapes,
-                    }
+                    if composite_record["message"]:
+                        self._log("INFO", f"{pipe_id} {composite_record['message']}")
                     inspect_info = dict(
                         composite_record, pipe_id=pipe_id, last_frame_epoch=timeline.get("last_frame_epoch"),
                         failure_reason=failure_reason or None,
@@ -2531,7 +2562,7 @@ class HikRobotService:
                 self._log(
                     "INFO",
                     "四视角展开完成: %s，%d × %d，算法 %.0f ms，触发至出图 %.1f ms @ %s" % (
-                        pipe_id, unwrapped_width, unwrapped_height, bridge_elapsed_ms,
+                        pipe_id, unwrapped_width, unwrapped_height, composite_record["elapsed_ms"],
                         timeline["durations_ms"]["result_ready_from_start"],
                         format_timeline_timestamp(unwrapped_ready),
                     ),

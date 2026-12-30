@@ -97,7 +97,7 @@
   };
 
   const params = new URLSearchParams(window.location.search);
-  const isStandalone = params.get("standalone") === "1";
+  const isStandalone = params.get("standalone") === "1" && params.get("view") === "daily";
   let selectedDate = /^\d{4}-\d{2}-\d{2}$/.test(params.get("date") || "") ? params.get("date") : "";
   let statsData = null;
   let hourlyScope = "active"; // "active" | "all"
@@ -256,7 +256,7 @@
     }
     if (emptyDesc) {
       emptyDesc.textContent = data.is_today
-        ? "开启「04 流水线检测」并开始过管后，每根钢管的判定结果都会自动实时汇总到本界面。"
+        ? "开启「流水线检测」后，每根钢管的判定结果都会自动汇总到这里。"
         : "该日期未检索到已归档的钢管检测结果，可切换至其他有生产记录的日期查看。";
     }
     if (emptyJumpLatestBtn) {
@@ -395,7 +395,7 @@
     if (heroFootRight) {
       heroFootRight.innerHTML = s.avg_after_last_frame_ms != null
         ? `<span>出图至判定均耗 <strong>${Math.round(s.avg_after_last_frame_ms)} ms</strong></span>`
-        : `<span>数据源：<strong>${escapeHtml(data.output_dir || "captures")}</strong></span>`;
+        : "";
     }
   }
 

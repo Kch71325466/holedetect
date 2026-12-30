@@ -21,6 +21,7 @@ from .geometry import (
 )
 from .hole_blending import blend_holes
 from .holes import Hole, HoleSettings, find_hole_groups, find_holes
+from .round_calibration import RoundHistory, flank_reference, resolve_projection
 from .ring_alignment import (
     AUTO_RING_CALIBRATION_ID, ProjectionReference, estimate_ring_alignment, has_cylindrical_pair_overlap,
 )
@@ -54,6 +55,7 @@ class Recipe:
     nominal_phase_calibration: PhaseCalibration | None = None
     input_widths: tuple[int, ...] | None = None  # Per-view sensor ROI in native pixels.
     projection_reference: ProjectionReference | None = None
+    round_history: RoundHistory = ()
 
     @property
     def reference_grid(self) -> tuple[int, int]:
@@ -315,9 +317,16 @@ class TubeUnwrapper:
                             f"Camera {i + 1} (cam_{i * 90}): {exc}，背景分割失败: {bg_exc}，纹理定位失败: {tex_exc}"
                         ) from tex_exc
 
-        def locate_one(i: int):
-            original = initial_location(i)
-            if reference is None or not reference.unstable_sides(original[0], i):
+        try:
+            initial = _run_parallel(localization_executor, initial_location, 4)
+        except ValueError as exc:
+            return replace(failure(UnwrapStatus.REVIEW, str(exc)), allow_face_fallback=True)
+        retry_ref = (flank_reference(reference, r.round_history, [row[0] for row in initial])
+                     if reference is not None else None)
+
+        def retry_side(i: int):
+            original = initial[i]
+            if retry_ref is None or not retry_ref.unstable_sides(original[0], i):
                 return original
             # Check the motion of the wall independently of the intensity edge.
             # Use the measured silhouette only if both flanks are now stable.
@@ -325,14 +334,11 @@ class TubeUnwrapper:
                 body, camera = locate_body_from_texture(loc_gray[i], r.cameras[i], texture_only=True)
             except ValueError:
                 return original
-            if not reference.accepts_texture(body, original[0], i):
+            if not retry_ref.accepts_texture(body, original[0], i):
                 return original
             return body, camera, "texture"
 
-        try:
-            located = _run_parallel(localization_executor, locate_one, 4)
-        except ValueError as exc:
-            return replace(failure(UnwrapStatus.REVIEW, str(exc)), allow_face_fallback=True)
+        located = _run_parallel(localization_executor, retry_side, 4)
         geometries, cameras, recovered = zip(*located, strict=True)
         for i, body in enumerate(geometries):
             if _lost_scan_rows(loc_gray[i], body):
@@ -392,23 +398,14 @@ class TubeUnwrapper:
             return failure(UnwrapStatus.REVIEW, "管径符合工位参考，但未确认四路重叠，请检查标定和原图")
         if aligned is not None:
             if reference is not None:
-                stabilized = reference.apply(aligned, geometries, ref_w, sensor_widths)
-                if needs_reference and stabilized is None:
-                    return failure(UnwrapStatus.REVIEW, "管径符合工位参考，但相位或轮廓不可靠，请检查标定和原图")
-                projection_info = {
-                    "reference": reference.id, "applied": stabilized is not None,
-                    "texture_views": tex_views,
-                    "raw_surface": stabilized is not None and reference.raw_surface,
-                    "measured_phases": [round(p, 3) for p in aligned.phases],
-                    "measured_perspective": round(aligned.perspective, 6),
-                    "pair_correlations": [round(v, 4) for v in aligned.pair_correlations],
-                }
-                if stabilized is not None:
-                    if reference.raw_surface:
-                        surface_frames = loc_gray
-                    geometries, aligned, diameters = stabilized
-                    projection_info.update(measured_diameters=diameters, phases=list(reference.phases),
-                                           perspective=reference.perspective, diameters=list(reference.diameters))
+                try:
+                    geometries, aligned, projection_info = resolve_projection(
+                        reference, r.round_history, aligned, geometries, sensor_widths, needs_reference, tex_views,
+                    )
+                except ValueError as exc:
+                    return failure(UnwrapStatus.REVIEW, str(exc))
+                if projection_info['raw_surface']:
+                    surface_frames = loc_gray
             cameras = tuple(
                 replace(camera, phase=phase, perspective=aligned.perspective)
                 for camera, phase in zip(cameras, aligned.phases, strict=True)

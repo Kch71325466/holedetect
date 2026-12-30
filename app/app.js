@@ -11,6 +11,15 @@
   const STORAGE_KEY = "hikrobotCapture.ui.v1";
 
   const ui = {
+    adminEntry: document.getElementById("adminEntryBtn"),
+    adminExit: document.getElementById("adminExitBtn"),
+    adminLogin: document.getElementById("adminLoginDialog"),
+    adminForm: document.getElementById("adminLoginForm"),
+    adminPassword: document.getElementById("adminPassword"),
+    adminSetupHint: document.getElementById("adminSetupHint"),
+    adminLoginError: document.getElementById("adminLoginError"),
+    adminSubmit: document.getElementById("adminLoginSubmit"),
+    inspectionDebugTab: document.getElementById("inspectionDebugTab"),
     singleViewTab: document.getElementById("singleViewTab"),
     quadViewTab: document.getElementById("quadViewTab"),
     unwrappedViewTab: document.getElementById("unwrappedViewTab"),
@@ -127,14 +136,20 @@
     try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); }
     catch { return {}; }
   })();
-  const VALID_VIEWS = ["single", "quad", "unwrapped", "inspection", "daily"];
+  const workerViews = ["inspection", "daily"];
+  const adminViews = ["single", "quad", "unwrapped", "inspection"];
   const requestedView = new URLSearchParams(window.location.search).get("view")
     || window.location.hash.replace(/^#/, "");
-  const initialView = VALID_VIEWS.includes(requestedView)
-    ? requestedView
-    : VALID_VIEWS.includes(savedUi.view)
-      ? savedUi.view
-      : "single";
+  // A new page is always locked, even with an old saved camera view or a deep link.
+  const initialView = workerViews.includes(requestedView) ? requestedView : "inspection";
+  let returnView = initialView;
+  const restartHint = "旧版服务仍在运行。请停止检测和采集，等待保存完成，在原启动窗口按 Ctrl+C 退出，再运行「一键部署启动.bat」并刷新网页。";
+  let outdatedConsole = false;
+  let adminToken = "";
+  let adminActivity = false;
+  let lockTimer;
+  let idleMs;
+  const isAdmin = () => Boolean(adminToken);
   const state = {
     selected: Number.isInteger(savedUi.selected) ? savedUi.selected : 0,
     view: initialView,
@@ -151,6 +166,7 @@
     actionBusy: false,
     previousPipeCount: 0,
     latestUnwrappedPipeId: "",
+    latestUnwrappedRevision: "",
     latestUnwrappedAt: "",
     retryUnwrappedImage: false,
     pendingUnwrappedReveal: false,
@@ -174,7 +190,7 @@
   let flashTimer = null;
 
   function saveUiState() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ selected: state.selected, view: state.view }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ selected: state.selected }));
   }
 
   function buildUi() {
@@ -218,7 +234,7 @@
     }
     state.selected = Math.min(3, Math.max(0, state.selected));
     buildMappingRows();
-    setView(state.view, false);
+    setView(state.view);
   }
 
   function validateSerialHint(raw) {
@@ -537,7 +553,7 @@
   }
 
   async function openCameraMapping(initialSlot = state.selected) {
-    if (!ui.cameraMappingModal) return;
+    if (!isAdmin() || !ui.cameraMappingModal) return;
     state.mappingOpen = true;
     state.mappingActiveSlot = Math.min(3, Math.max(0, Number(initialSlot) || 0));
     state.mappingDirty = [false, false, false, false];
@@ -627,8 +643,9 @@
     saveUiState();
   }
 
-  function setView(view, persist = true) {
-    state.view = VALID_VIEWS.includes(view) ? view : "single";
+  function setView(view) {
+    if (!(isAdmin() ? adminViews : workerViews).includes(view)) return;
+    state.view = view;
     const isInspection = state.view === "inspection";
     const isDaily = state.view === "daily";
     const isStandaloneBoard = isInspection || isDaily;
@@ -643,12 +660,15 @@
     ui.singleViewTab.classList.toggle("active", state.view === "single");
     ui.quadViewTab.classList.toggle("active", state.view === "quad");
     ui.unwrappedViewTab.classList.toggle("active", state.view === "unwrapped");
-    if (ui.inspectionViewTab) ui.inspectionViewTab.classList.toggle("active", isInspection);
+    ui.inspectionViewTab.classList.toggle("active", isInspection && !isAdmin());
+    ui.inspectionDebugTab.classList.toggle("active", isInspection && isAdmin());
+    for (const tab of document.querySelectorAll(".view-tab")) {
+      tab.setAttribute("aria-pressed", String(tab.classList.contains("active")));
+    }
     if (ui.dailyStatsViewTab) ui.dailyStatsViewTab.classList.toggle("active", isDaily);
     updateViewportVisibility();
     updateSelectedCard();
     if (showCameras) renderFrames();
-    if (persist) saveUiState();
     window.dispatchEvent(new CustomEvent("console:viewchange", { detail: { view: state.view } }));
   }
 
@@ -785,8 +805,10 @@
     const stamp = result.captured_at || "";
     // A full-state response already in flight must not undo a newer result notification.
     if (changed && stamp && stamp < state.latestUnwrappedAt) return false;
-    if (changed || state.retryUnwrappedImage) {
+    const revision = result.revision || "";
+    if (changed || state.retryUnwrappedImage || revision !== state.latestUnwrappedRevision) {
       state.latestUnwrappedPipeId = pipeId;
+      state.latestUnwrappedRevision = revision;
       state.latestUnwrappedAt = stamp;
       state.retryUnwrappedImage = false;
       // Do not show the previous pipe under the new batch number during fetch/decode.
@@ -810,6 +832,7 @@
       };
       const url = new URL(result.url, window.location.href);
       url.searchParams.set("pipe", pipeId);
+      if (revision) url.searchParams.set("revision", revision);
       ui.unwrappedImage.src = url.href;
     }
     updateTrainingButton(ui.unwrappedTrainingBtn, pipeId, stamp, !ui.unwrappedImage.hidden, result.training_label);
@@ -843,7 +866,7 @@
           after = result.pipe_id;
           window.dispatchEvent(new CustomEvent("console:unwrapped", { detail: result }));
         }
-        if (result && updateUnwrappedResult(result) && state.view !== "inspection" && state.view !== "daily") {
+        if (isAdmin() && result && updateUnwrappedResult(result) && state.view !== "inspection" && state.view !== "daily") {
           setView("unwrapped");
           showCaptureFlash("展开图已生成");
         }
@@ -1015,18 +1038,96 @@
     };
     state.renderTimer = requestAnimationFrame(loop);
   }
+  // The token belongs only to this page. Do not put it in cookies, URLs or browser storage.
+  async function consoleFetch(path, options = {}) {
+    const token = adminToken;
+    if (!token) return fetch(path, options);
+    const url = new URL(path, location.href);
+    if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) throw new Error("请求地址无效");
+    const headers = new Headers(options.headers);
+    headers.set("X-Admin-Token", token);
+    if (adminActivity) {
+      headers.set("X-Admin-Active", "1");
+      adminActivity = false;
+    }
+    const response = await fetch(url, { ...options, headers, redirect: "error" });
+    if (response.status === 401 && token === adminToken) lockAdmin(true);
+    return response;
+  }
+
+  function noteAdminActivity() {
+    if (!isAdmin()) return;
+    adminActivity = true;
+    window.clearTimeout(lockTimer);
+    lockTimer = window.setTimeout(() => lockAdmin(true), idleMs);
+  }
+
+  function lockAdmin(expired = false) {
+    if (!isAdmin()) return;
+    const token = adminToken;
+    adminToken = "";
+    window.clearTimeout(lockTimer);
+    void fetch("/api/admin/logout", {
+      method: "POST", headers: { "X-Admin-Token": token }, keepalive: true,
+    }).catch(() => {});
+    document.body.classList.remove("admin-mode");
+    for (const dialog of document.querySelectorAll("dialog[data-admin-only][open]")) dialog.close();
+    state.mappingOpen = state.inputDirty = state.unwrapSizeDirty = false;
+    ui.cameraMappingModal.hidden = true;
+    ui.toastStack.replaceChildren();
+    setView(returnView);
+    window.dispatchEvent(new Event("console:accesschange"));
+    ui.adminEntry.focus();
+    if (expired) showToast("调试已锁定", "请重新输入管理员密码。", "warn");
+  }
+
+  async function loginAdmin(event) {
+    event.preventDefault();
+    if (ui.adminSubmit.disabled) return;
+    if (outdatedConsole) {
+      ui.adminPassword.value = "";
+      ui.adminLoginError.textContent = restartHint;
+      return;
+    }
+    ui.adminLoginError.textContent = "";
+    ui.adminSubmit.disabled = true;
+    try {
+      const { token, idle_seconds } = await apiRequest("/api/admin/login", { password: ui.adminPassword.value });
+      if (!token) throw new Error("未能登录，请重试。");
+      adminToken = token;
+      idleMs = idle_seconds * 1000;
+      returnView = state.view;
+      ui.adminLogin.close();
+      noteAdminActivity();
+      document.body.classList.add("admin-mode");
+      setView("single");
+      window.dispatchEvent(new Event("console:accesschange"));
+      ui.singleViewTab.focus();
+      void pollState();
+      void loadClassifyStorageSettings();
+    } catch (err) {
+      ui.adminLoginError.textContent = err.message;
+      ui.adminPassword.focus();
+    } finally {
+      ui.adminPassword.value = "";
+      ui.adminSubmit.disabled = false;
+    }
+  }
+
   async function apiRequest(path, body = null) {
     const options = { method: body === null ? "GET" : "POST", headers: {} };
     if (body !== null) {
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
-    const response = await fetch(path, options);
+    const response = await consoleFetch(path, options);
     let data = {};
     try { data = await response.json(); } catch { data = {}; }
+    if (path === "/api/admin/login" && response.status === 404) throw new Error(restartHint);
     if (!response.ok || data.ok === false) {
       throw new Error(data.error || `请求失败 (${response.status})`);
     }
+    if (path === "/api/state") outdatedConsole = data.console_api !== 2;
     if (data.state) updateServerState(data.state);
     return data;
   }
@@ -1293,7 +1394,16 @@
   function updateServerState(server) {
     if (!server) return;
     const previousPipes = state.previousPipeCount;
+    const wasMonitoring = Boolean(state.server?.config);
     state.server = server;
+    if (!isAdmin() || !server.config) {
+      ui.adminSetupHint.hidden = server.admin_configured !== false;
+      state.previousPipeCount = server.pipe_count || 0;
+      ui.footerPipes.textContent = String(state.previousPipeCount);
+      updateStatusText(server);
+      window.dispatchEvent(new CustomEvent("console:state", { detail: server }));
+      return;
+    }
     showUnwrapSize(server.unwrap_size);
     syncInputsFromConfig(server);
     updateSdkStatus(server);
@@ -1321,7 +1431,7 @@
       server.latest_unwrapped?.pipe_id === server.save_pipe_id
     );
     const resultReadyPhases = ["unwrapped_ready", "raw_saving", "raw_saved", "completed"];
-    if (resultChanged && sameActiveSave && resultReadyPhases.includes(server.save_phase)) {
+    if (wasMonitoring && resultChanged && sameActiveSave && resultReadyPhases.includes(server.save_phase)) {
       if (state.view !== "inspection" && state.view !== "daily") {
         setView("unwrapped");
         showCaptureFlash("展开图已生成");
@@ -1358,7 +1468,6 @@
   function updateCameraCards(server) {
     const online = (server.cameras || []).filter((camera) => camera.status === "online").length;
     ui.onlineSummary.textContent = `${online} / 4 在线`;
-    ui.footerOnline.textContent = `${online} / 4`;
 
     (server.cameras || []).forEach((camera, index) => {
       const card = state.cards[index];
@@ -1426,6 +1535,17 @@
     const modeLabels = { idle: "空闲", preview: "实时预览", acquisition: "等待光电触发" };
     const modeLabel = modeLabels[server.mode] || "空闲";
     const online = (server.cameras || []).filter((camera) => camera.status === "online").length;
+    ui.footerOnline.textContent = `${online} / 4`;
+    if (!isAdmin()) {
+      ui.footerMode.textContent = modeLabel;
+      const running = server.mode === "acquisition";
+      if (!server.sdk_ready) ui.footerStatus.textContent = "相机服务未就绪，请联系管理员";
+      else if (running && server.line0_capturing) ui.footerStatus.textContent = "正在采集钢管图像";
+      else if (running) ui.footerStatus.textContent = server.line0_armed ? "等待钢管通过" : "等待光电开关复位";
+      else ui.footerStatus.textContent = server.mode === "preview" ? "相机预览中" : "检测服务已连接";
+      ui.footerDot.style.background = server.sdk_ready ? "var(--accent)" : "var(--danger)";
+      return;
+    }
     ui.currentModeLabel.textContent = server.preview_paused ? "展开中，预览已暂停" : modeLabel;
     ui.footerMode.textContent = modeLabel;
     ui.acquisitionState.textContent = server.mode === "acquisition" ? "运行中" : "已停止";
@@ -1561,28 +1681,31 @@
   }
 
   function pollPreviews() {
-    if (state.server?.preview_paused || state.view === "inspection" || state.view === "daily") return;
-    const cameras = state.server?.cameras || [];
-    cameras.forEach((camera, index) => {
+    if (!isAdmin() || state.server?.preview_paused || state.view === "inspection") return;
+    (state.server?.cameras || []).forEach(async (camera, index) => {
       if (camera.status !== "online" || state.previewInFlight[index]) return;
       state.previewInFlight[index] = true;
-      const image = new Image();
-      image.decoding = "async";
-      image.onload = () => {
-        state.previewImages[index] = image;
+      let url;
+      try {
+        const response = await consoleFetch(`/api/preview/${index}.bmp`);
+        if (!response.ok) return;
+        const image = new Image();
+        url = URL.createObjectURL(await response.blob());
+        image.src = url;
+        await image.decode();
+        if (isAdmin()) state.previewImages[index] = image;
+      } catch {
+        // Retry unavailable frames on the next preview tick.
+      } finally {
+        if (url) URL.revokeObjectURL(url);
         state.previewInFlight[index] = false;
-      };
-      image.onerror = () => {
-        state.previewInFlight[index] = false;
-      };
-      image.src = `/api/preview/${index}.bmp?t=${Date.now()}`;
+      }
     });
   }
 
   async function pollState() {
     try {
-      const data = await apiRequest("/api/state");
-      if (data.state) updateServerState(data.state);
+      await apiRequest("/api/state");
     } catch (error) {
       ui.footerStatus.textContent = "本地采集服务连接中断";
       ui.footerDot.style.background = "var(--danger)";
@@ -1644,6 +1767,24 @@
     ui.unwrapWidth.addEventListener("input", editUnwrapSize);
     ui.unwrapHeight.addEventListener("input", editUnwrapSize);
     ui.unwrapSizeForm.addEventListener("submit", saveUnwrapSize);
+    ui.adminEntry.addEventListener("click", () => {
+      ui.adminLoginError.textContent = outdatedConsole ? restartHint : "";
+      ui.adminLogin.showModal();
+    });
+    ui.adminForm.addEventListener("submit", loginAdmin);
+    ui.adminLogin.addEventListener("cancel", event => {
+      if (ui.adminSubmit.disabled) event.preventDefault();
+    });
+    ui.adminLogin.addEventListener("close", () => ui.adminForm.reset());
+    document.getElementById("adminLoginCancel").addEventListener("click", () => {
+      if (!ui.adminSubmit.disabled) ui.adminLogin.close();
+    });
+    ui.adminExit.addEventListener("click", () => lockAdmin());
+    for (const name of ["pointerdown", "keydown", "wheel"]) {
+      document.addEventListener(name, noteAdminActivity, { passive: true, capture: true });
+    }
+    window.addEventListener("pagehide", () => lockAdmin());
+    ui.inspectionDebugTab.addEventListener("click", () => setView("inspection"));
     ui.singleViewTab.addEventListener("click", () => setView("single"));
     ui.quadViewTab.addEventListener("click", () => setView("quad"));
     ui.unwrappedViewTab.addEventListener("click", () => setView("unwrapped"));
@@ -1776,7 +1917,7 @@
         return;
       }
       if (event.ctrlKey && event.key === "Enter") {
-        if (state.mappingOpen || state.view === "inspection" || state.view === "daily") return;
+        if (!isAdmin() || state.mappingOpen || state.view === "inspection" || document.querySelector("dialog[open]")) return;
         const tag = event.target?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
         event.preventDefault();
@@ -1797,26 +1938,14 @@
     window.setInterval(updateClock, 1000);
     startRenderLoop();
     await pollState();
-    void loadClassifyStorageSettings();
     watchUnwrappedResults();
     state.pollTimer = window.setInterval(pollState, 900);
     state.previewTimer = window.setInterval(pollPreviews, 360);
-    window.setTimeout(() => {
-      if (new URLSearchParams(window.location.search).get("standalone") === "1") return;
-      const server = state.server;
-      if (!server) return;
-      if (!server.sdk_ready) {
-        showToast("MVS SDK 未就绪", server.sdk_error || "请检查 MVS 安装。", "error");
-      } else {
-        const online = (server.cameras || []).filter((camera) => camera.status === "online").length;
-        if (online === 0) {
-          showToast("尚未发现相机", "请确认相机供电、网线和 IP 后点击“刷新”。", "warn");
-        }
-      }
-    }, 800);
   }
 
   window.consoleBus = {
+    isAdmin,
+    consoleFetch,
     showToast,
     updateTrainingButton,
     getView: () => state.view,

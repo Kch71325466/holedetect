@@ -7,6 +7,7 @@
   <title>方圆钢管视觉检测控制台</title>
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="inspection.css">
+  <link rel="stylesheet" href="round_calibration.css">
   <link rel="stylesheet" href="daily_stats.css">
 </head>
 <body>
@@ -20,29 +21,37 @@
             <path d="M20 13v14M13 20h14" />
           </svg>
         </div>
-        <h1>方圆钢管视觉检测控制台</h1>
+        <h1 data-worker-only>方圆钢管视觉检测</h1>
+        <h1 data-admin-only>管理员调试</h1>
       </div>
 
-      <nav class="view-tabs" aria-label="视图切换">
-        <button class="view-tab active" id="singleViewTab" type="button">
-          <span class="tab-index">01</span> 单路监看
-        </button>
-        <button class="view-tab" id="quadViewTab" type="button">
-          <span class="tab-index">02</span> 四路监看
-        </button>
-        <button class="view-tab" id="unwrappedViewTab" type="button">
-          <span class="tab-index">03</span> 展开结果
-        </button>
-        <button class="view-tab" id="inspectionViewTab" type="button">
-          <span class="tab-index">04</span> 流水线检测<span class="tab-live-dot" id="inspectionTabDot" hidden aria-hidden="true"></span>
+      <nav class="view-tabs worker-tabs" data-worker-only aria-label="生产工作台">
+        <button class="view-tab active" id="inspectionViewTab" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V4h4m10 0h4v4M3 16v4h4m10 0h4v-4M2 12h20M8 8h8M8 16h8"/></svg>
+          流水线检测<span class="tab-live-dot" id="inspectionTabDot" hidden aria-hidden="true"></span>
         </button>
         <button class="view-tab" id="dailyStatsViewTab" type="button">
-          <span class="tab-index">05</span> 每日统计
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h17M9 15v-4m5 4V5m5 10V8"/></svg>
+          每日统计
         </button>
+      </nav>
+      <nav class="view-tabs admin-tabs" data-admin-only aria-label="管理员调试">
+        <button class="view-tab" id="singleViewTab" type="button">单路监看</button>
+        <button class="view-tab" id="quadViewTab" type="button">四路监看</button>
+        <button class="view-tab" id="unwrappedViewTab" type="button">展开结果</button>
+        <button class="view-tab" id="inspectionDebugTab" type="button">检测调试</button>
       </nav>
 
       <div class="top-status">
-        <div class="scope-badge"><span id="sdkBadgeDot"></span><span id="sdkBadgeText">MVS SDK 检测中</span></div>
+        <div class="scope-badge" data-admin-only><span id="sdkBadgeDot"></span><span id="sdkBadgeText">MVS SDK 检测中</span></div>
+        <button class="access-button" id="adminEntryBtn" data-worker-only type="button" aria-haspopup="dialog" aria-controls="adminLoginDialog">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+          管理员调试
+        </button>
+        <button class="access-button" id="adminExitBtn" data-admin-only type="button" title="返回生产工作台并锁定调试功能">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></svg>
+          退出调试
+        </button>
         <button class="topbar-fullscreen-btn" id="appFullscreenBtn" type="button" title="切换全屏显示" aria-pressed="false">
           <svg class="fs-icon-enter" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
           <svg class="fs-icon-exit" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
@@ -55,7 +64,7 @@
       </div>
     </header>
 
-    <main class="main-layout" id="consoleMainLayout">
+    <main class="main-layout" id="consoleMainLayout" data-admin-only hidden>
       <aside class="sidebar panel">
         <div class="panel-heading">
           <div>
@@ -139,7 +148,7 @@
                 <img id="unwrappedImage" alt="钢管四视角展开结果" hidden>
               </div>
               <div class="unwrapped-placeholder" id="unwrappedPlaceholder">
-                <span class="unwrapped-placeholder-mark">03</span>
+                <svg class="unwrapped-placeholder-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-16v16"/></svg>
                 <strong>暂无展开结果</strong>
                 <p>完成一次四路钢管采集后，这里会直接显示拼接后的侧面展开图。</p>
               </div>
@@ -385,7 +394,7 @@
       </aside>
     </main>
 
-    <section class="inspection-view" id="inspectionView" aria-label="流水线检测" hidden>
+    <section class="inspection-view" id="inspectionView" aria-label="流水线检测">
       <div class="inspection-workspace" id="inspectionWorkspace">
         <aside class="inspection-history-panel panel" id="pipeHistoryPanel" aria-label="历史检测记录">
           <div class="panel-heading inspection-history-heading">
@@ -422,10 +431,10 @@
 
           <div class="inspection-history-search-wrap">
             <input type="search" id="pipeHistorySearch" placeholder="搜索批次号、模板名、原因..." autocomplete="off" aria-label="搜索历史检测记录">
-            <button type="button" class="history-batch-toggle" id="pipeHistoryBatchBtn" aria-pressed="false" title="批量选择并删除历史记录">批量</button>
+            <button type="button" class="history-batch-toggle" id="pipeHistoryBatchBtn" data-admin-only aria-pressed="false" title="批量选择并删除历史记录">批量</button>
           </div>
 
-          <div class="inspection-history-batchbar" id="pipeHistoryBatchBar" hidden>
+          <div class="inspection-history-batchbar" id="pipeHistoryBatchBar" data-admin-only hidden>
             <label class="history-batch-selectall">
               <input type="checkbox" id="pipeHistorySelectAll">
               <span id="pipeHistorySelectedCount">已选 0 条</span>
@@ -436,7 +445,7 @@
             </div>
           </div>
 
-          <div class="history-delete-confirm" id="pipeHistoryDeleteConfirm" hidden>
+          <div class="history-delete-confirm" id="pipeHistoryDeleteConfirm" data-admin-only hidden>
             <p id="pipeHistoryDeleteConfirmText"></p>
             <div>
               <button type="button" class="history-danger-btn" id="pipeHistoryConfirmDeleteBtn">确认删除</button>
@@ -479,7 +488,7 @@
 
           <div class="inspection-history-banner" id="pipeHistoryBanner" hidden>
             <div class="history-banner-info">
-              <span class="history-banner-tag">历史回看</span>
+              <span class="history-banner-tag" id="pipeHistoryBannerTag">历史回看</span>
               <strong id="pipeHistoryBannerText"></strong>
               <span id="pipeHistoryBannerMeta"></span>
             </div>
@@ -487,13 +496,25 @@
               <button type="button" id="pipeHistoryPrevBtn" title="上一条（更新）">‹ 上一条</button>
               <button type="button" id="pipeHistoryNextBtn" title="下一条（更早）">下一条 ›</button>
               <button type="button" class="history-enroll-btn" id="pipeHistoryEnrollBtn" title="将该历史记录直接录入为检测模板" disabled>录入为模板</button>
-              <button type="button" id="pipeHistoryOpenFolderBtn" title="在资源管理器中打开该批次目录">打开目录</button>
-              <button type="button" class="history-danger-btn" id="pipeHistoryDeleteBtn" title="删除该历史检测记录及批次目录">删除记录</button>
+              <button type="button" id="pipeHistoryOpenFolderBtn" data-admin-only title="在资源管理器中打开该批次目录">打开目录</button>
+              <button type="button" class="history-danger-btn" id="pipeHistoryDeleteBtn" data-admin-only title="删除该历史检测记录及批次目录">删除记录</button>
               <button type="button" class="history-banner-live-btn" id="pipeHistoryBackToLiveBtn">返回实时检测</button>
+            </div>
+            <div class="history-replay history-banner-actions" id="pipeHistoryReplayBar" data-admin-only hidden>
+              <select id="pipeHistoryReplaySize" aria-label="本次调试展开尺寸" title="仅用于调试，不修改采集设置">
+                <option value="">当前展开尺寸</option>
+              </select>
+              <button type="button" id="pipeHistoryReplayBtn" aria-describedby="pipeHistoryReplayHint" disabled>重新展开并检测</button>
+              <div class="history-replay-switch" id="pipeHistoryReplaySwitch" role="group" aria-label="查看原记录或调试结果" hidden>
+                <button type="button" id="pipeHistoryOriginalBtn" aria-pressed="true">原记录</button>
+                <button type="button" id="pipeHistoryTrialBtn" aria-pressed="false">调试结果</button>
+              </div>
+              <button type="button" id="pipeHistoryApplyReplayBtn" aria-haspopup="dialog" hidden disabled>覆盖原判定</button>
+              <span id="pipeHistoryReplayHint" role="status"></span>
             </div>
           </div>
 
-          <div class="history-banner-delete-confirm" id="pipeHistoryBannerDeleteConfirm" hidden>
+          <div class="history-banner-delete-confirm" id="pipeHistoryBannerDeleteConfirm" data-admin-only hidden>
             <span id="pipeHistoryBannerDeleteText"></span>
             <div class="history-banner-actions">
               <button type="button" class="history-danger-btn" id="pipeHistoryBannerConfirmDeleteBtn">确认删除</button>
@@ -521,7 +542,7 @@
                 </div>
                 <div class="inspection-placeholder" id="templateImagePlaceholder">
                   <strong>未选择模板</strong>
-                  <p>请先录入或在右侧选择一个检测模板。</p>
+                  <p>请在右侧选择检测模板。</p>
                 </div>
               </div>
             </div>
@@ -548,8 +569,17 @@
                   <canvas id="pipeInspectionOverlay" aria-hidden="true" hidden></canvas>
                 </div>
                 <div class="inspection-placeholder" id="pipeImagePlaceholder">
-                  <strong>暂无展开图</strong>
-                  <p>点击“开启流水线检测”自动开始检测，点击“采集新样管”可在本页直接录入模板，也可点击左侧历史记录查看或设为模板。</p>
+                  <svg class="pipe-standby" viewBox="0 0 156 84" aria-hidden="true">
+                    <path d="M2 24V8h16m120 0h16v16M2 60v16h16m120 0h16V60"/>
+                    <g class="pipe-outline">
+                      <ellipse cx="36" cy="42" rx="11" ry="20"/><ellipse cx="36" cy="42" rx="7" ry="15"/>
+                      <path d="M36 22h84a11 20 0 0 1 0 40H36M57 31h62m-62 22h62"/>
+                      <circle cx="62" cy="42" r="3"/><circle cx="89" cy="42" r="3"/><circle cx="116" cy="42" r="3"/>
+                    </g>
+                    <path d="M76 12v60"/>
+                  </svg>
+                  <strong>等待检测</strong>
+                  <p>确认右侧模板后，点击「开启流水线检测」。</p>
                 </div>
               </div>
             </div>
@@ -587,19 +617,18 @@
           </div>
         </section>
 
-        <aside class="inspection-sidebar" aria-label="判定与设置">
+        <aside class="inspection-sidebar" aria-label="检测控制与判定">
           <section class="inspection-panel panel" aria-labelledby="inspectionResultTitle">
             <div class="inspection-panel-head">
               <div class="inspection-panel-head-title">
                 <h2 id="inspectionResultTitle">判定结果</h2>
                 <span class="verdict-source-badge" id="pipeVerdictSourceBadge" hidden>历史记录</span>
               </div>
-              <div class="inspection-panel-head-right">
+              <div class="inspection-panel-head-right" data-admin-only>
                 <button type="button" class="voice-quick-badge" id="pipeVoiceQuickBadge" title="点击切换语音播报开关" aria-pressed="true">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path class="voice-wave" d="M15.5 8.5a5 5 0 0 1 0 7M18.8 5.8a9 9 0 0 1 0 12.4"/></svg>
                   <span id="pipeVoiceQuickLabel">语音开</span>
                 </button>
-                <span id="pipeLineState" class="inspection-line-state">正在读取状态</span>
               </div>
             </div>
             <div id="pipeInspectionStatus" class="inspection-status" role="status">
@@ -611,75 +640,92 @@
                 <p id="pipeVerdictActionNote" class="inspection-action-note" hidden></p>
               </div>
             </div>
-            <button type="button" id="pipeTrainingBtn" class="training-save-btn" aria-haspopup="dialog" disabled>保存训练样本</button>
+            <button type="button" id="pipeTrainingBtn" data-admin-only class="training-save-btn" aria-haspopup="dialog" disabled>保存训练样本</button>
           </section>
 
-          <section class="inspection-panel panel" aria-labelledby="inspectionControlsTitle">
-            <h2 id="inspectionControlsTitle">检测设置</h2>
+          <section class="inspection-panel panel line-controls" aria-labelledby="inspectionControlsTitle">
+            <div class="inspection-panel-head">
+              <h2 id="inspectionControlsTitle">流水线控制</h2>
+              <span id="pipeLineState" class="inspection-line-state">正在读取状态</span>
+            </div>
             <div class="inspection-fields">
-              <label for="pipeTemplateSelect">检测模板</label>
+              <div class="round-launch-row">
+                <label for="pipeTemplateSelect">检测模板</label>
+                <button data-admin-only type="button" id="roundOpen" aria-haspopup="dialog" disabled>
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 1v5m0 12v5M1 12h5m12 0h5"/></svg>圆管标定
+                </button>
+              </div>
               <select id="pipeTemplateSelect" disabled>
                 <option value="">请选择模板</option>
               </select>
-              <p id="pipeDebugTemplateHint" class="inspection-hint" hidden>仅供调试。检出任何孔洞或表面异常均不通过，生产前请切换样管模板。</p>
-              <div class="template-actions">
+              <button class="inspection-toggle" id="pipeInspectionToggle" type="button" aria-pressed="false" disabled>开启流水线检测</button>
+              <p id="pipeLineHint" class="inspection-hint">开启后自动连接相机，等待钢管通过。</p>
+              <p id="pipeDebugTemplateHint" data-admin-only class="inspection-hint" hidden>仅供调试。检出任何孔洞或表面异常均不通过，生产前请切换样管模板。</p>
+              <div class="template-actions" data-admin-only>
                 <button id="pipeViewTemplate" type="button" disabled>查看模板</button>
                 <button id="pipeCompareTemplate" type="button" disabled>对比本次</button>
                 <button id="pipeDeleteTemplate" class="danger-button" type="button" disabled>删除模板</button>
               </div>
-              <div id="pipeDeleteConfirm" class="inspection-delete-confirm" hidden>
+              <div id="pipeDeleteConfirm" data-admin-only class="inspection-delete-confirm" hidden>
                 <p id="pipeDeleteConfirmText"></p>
                 <div>
                   <button id="pipeConfirmDeleteBtn" class="danger-button" type="button">确认删除</button>
                   <button id="pipeCancelDeleteBtn" type="button">取消</button>
                 </div>
               </div>
-              <div class="template-enroll-section" id="pipeTemplateEnrollSection">
-                <div class="template-enroll-head">
+              <details class="template-enroll-section" id="pipeTemplateEnrollSection" name="line-setup">
+                <summary class="template-enroll-head">
                   <span>模板录入</span>
                   <span class="template-enroll-badge" id="pipeEnrollStateBadge" hidden>等待样管</span>
+                </summary>
+                <div class="template-enroll-body">
+                  <div class="template-enroll-actions">
+                    <button id="pipeSampleCaptureBtn" class="enroll-capture-button" type="button" disabled title="直接连接相机并等待光电触发采集一根合格样管，采完自动停采">采集新样管</button>
+                    <button id="pipeRecordTemplate" type="button" disabled>录入当前样管</button>
+                  </div>
+                  <div id="pipeSampleCaptureBox" class="inspection-sample-box" hidden>
+                    <div class="sample-box-head">
+                      <span class="sample-pulse-dot" aria-hidden="true"></span>
+                      <strong id="pipeSampleBoxTitle">等待合格样管过线…</strong>
+                    </div>
+                    <p id="pipeSampleBoxDetail">已自动启动四路光电触发采集，请送入一根合格样管；生成展开图后将自动停采并显示供确认。</p>
+                    <div class="sample-box-actions">
+                      <button id="pipeSampleRetryBtn" class="enroll-capture-button" type="button" hidden>重新采集</button>
+                      <button id="pipeSampleCancelBtn" type="button">取消采集</button>
+                    </div>
+                  </div>
+                  <form id="pipeTemplateForm" class="inspection-enroll" hidden>
+                    <div class="enroll-source-row">
+                      <span class="enroll-source-tag" id="pipeEnrollSourceTag">当前样管</span>
+                      <span class="enroll-source-id" id="pipeEnrollSourceId"></span>
+                    </div>
+                    <p class="enroll-source-note" id="pipeEnrollSourceNote" hidden></p>
+                    <label for="pipeTemplateName">合格样管模板名</label>
+                    <input id="pipeTemplateName" name="name" required maxlength="60" placeholder="例如：型号A-15孔" autocomplete="off">
+                    <label for="pipeTemplateLink">圆管标定联动</label>
+                    <select id="pipeTemplateLink" name="calibration">
+                      <option value="auto">同步记录本次标定（仅圆管）</option>
+                      <option value="off">仅录模板，不新增标定</option>
+                    </select>
+                    <div class="enroll-form-actions">
+                      <button type="submit" class="enroll-confirm-button">确认录入</button>
+                      <button id="pipeRecaptureSample" type="button" hidden>重新采集</button>
+                      <button id="pipeCancelTemplate" type="button">取消</button>
+                    </div>
+                  </form>
+                  <p class="inspection-hint">可采集合格样管，也可选用左侧历史记录录入模板。</p>
                 </div>
-                <div class="template-enroll-actions">
-                  <button id="pipeSampleCaptureBtn" class="enroll-capture-button" type="button" disabled title="直接连接相机并等待光电触发采集一根合格样管，采完自动停采">采集新样管</button>
-                  <button id="pipeRecordTemplate" type="button" disabled>录入当前样管</button>
-                </div>
-                <div id="pipeSampleCaptureBox" class="inspection-sample-box" hidden>
-                  <div class="sample-box-head">
-                    <span class="sample-pulse-dot" aria-hidden="true"></span>
-                    <strong id="pipeSampleBoxTitle">等待合格样管过线…</strong>
-                  </div>
-                  <p id="pipeSampleBoxDetail">已自动启动四路光电触发采集，请送入一根合格样管；生成展开图后将自动停采并显示供确认。</p>
-                  <div class="sample-box-actions">
-                    <button id="pipeSampleRetryBtn" class="enroll-capture-button" type="button" hidden>重新采集</button>
-                    <button id="pipeSampleCancelBtn" type="button">取消采集</button>
-                  </div>
-                </div>
-                <form id="pipeTemplateForm" class="inspection-enroll" hidden>
-                  <div class="enroll-source-row">
-                    <span class="enroll-source-tag" id="pipeEnrollSourceTag">当前样管</span>
-                    <span class="enroll-source-id" id="pipeEnrollSourceId"></span>
-                  </div>
-                  <p class="enroll-source-note" id="pipeEnrollSourceNote" hidden></p>
-                  <label for="pipeTemplateName">合格样管模板名</label>
-                  <input id="pipeTemplateName" name="name" required maxlength="60" placeholder="例如：型号A-15孔" autocomplete="off">
-                  <div class="enroll-form-actions">
-                    <button type="submit" class="enroll-confirm-button">确认录入</button>
-                    <button id="pipeRecaptureSample" type="button" hidden>重新采集</button>
-                    <button id="pipeCancelTemplate" type="button">取消</button>
-                  </div>
-                </form>
-                <p class="inspection-hint">支持在本页直接采集合格样管，或从左侧历史记录录入模板，无需切回采图页。</p>
-              </div>
-              <label for="pipeInferenceBackend">推理设备</label>
-              <select id="pipeInferenceBackend" disabled>
+              </details>
+              <label for="pipeInferenceBackend" data-admin-only>推理设备</label>
+              <select id="pipeInferenceBackend" data-admin-only disabled>
                 <option value="cpu">CPU</option>
                 <option value="tensorrt">GPU · TensorRT FP16</option>
               </select>
-              <button class="inspection-toggle" id="pipeInspectionToggle" type="button" aria-pressed="false" disabled>开启流水线检测</button>
-              <p class="inspection-hint">开启后将自动连接相机并启动触发采集，无需先切回采图页手动开启。</p>
             </div>
-            <details class="inspection-limits">
-              <summary>对齐限位与孔洞公差</summary>
+            <details class="inspection-limits" name="line-setup">
+              <summary>检测参数<span>对齐限位与孔洞公差</span></summary>
+              <p class="inspection-hint" data-worker-only>停线并选好生产模板后可修改。保存后对所有生产模板生效。</p>
+              <p class="inspection-hint" id="pipeHistoryLimitsHint" data-admin-only hidden>调试时可直接试用下方数值。点击「保存公差」才会修改生产设置。</p>
               <form id="pipeInspectionLimits">
                 <label>圆周转角 ±° <input name="max_rotation_deg" type="number" min="0" max="180" step="0.1" required disabled></label>
                 <label>轴向平移 ±% <input name="max_axial_pct" type="number" min="0" max="25" step="0.01" required disabled></label>
@@ -691,7 +737,7 @@
             </details>
           </section>
 
-          <section class="inspection-panel panel inspection-voice-panel" id="pipeVoicePanel" aria-labelledby="inspectionVoiceTitle">
+          <section class="inspection-panel panel inspection-voice-panel" id="pipeVoicePanel" data-admin-only aria-labelledby="inspectionVoiceTitle">
             <div class="inspection-panel-head">
               <div class="inspection-panel-head-title">
                 <h2 id="inspectionVoiceTitle">语音播报</h2>
@@ -724,7 +770,7 @@
             </div>
           </section>
 
-          <section class="inspection-panel panel inspection-storage-panel" id="pipeStoragePanel" aria-labelledby="inspectionStorageTitle">
+          <section class="inspection-panel panel inspection-storage-panel" id="pipeStoragePanel" data-admin-only aria-labelledby="inspectionStorageTitle">
             <div class="inspection-panel-head">
               <h2 id="inspectionStorageTitle">保存位置</h2>
               <span class="inspection-storage-tag" id="pipeStorageModeTag">按结果分类</span>
@@ -823,7 +869,7 @@
           <section class="daily-empty-card" id="dailyEmptyCard" hidden>
             <div class="daily-empty-copy">
               <h3 id="dailyEmptyTitle">今日尚未产生检测记录</h3>
-              <p id="dailyEmptyDesc">开启「04 流水线检测」并开始过管后，每根钢管的判定结果都会自动实时汇总到本界面。</p>
+              <p id="dailyEmptyDesc">开启「流水线检测」后，每根钢管的判定结果都会自动汇总到这里。</p>
             </div>
             <div class="daily-empty-actions">
               <button type="button" class="daily-action-btn primary" id="dailyEmptyJumpLatestBtn" hidden>查看最近生产日</button>
@@ -985,21 +1031,21 @@
     <footer class="statusbar">
       <div class="status-left">
         <span class="status-dot" id="footerDot"></span>
-        <span id="footerStatus">正在初始化海康 MVS SDK</span>
+        <span id="footerStatus">正在连接检测服务</span>
       </div>
       <div class="status-center">
         <span>模式 <strong id="footerMode">空闲</strong></span>
         <span>相机 <strong id="footerOnline">0 / 4</strong></span>
-        <span>钢管 <strong id="footerPipes">0</strong></span>
+        <span>本次采集 <strong id="footerPipes">0</strong></span>
       </div>
-      <div class="status-right">
+      <div class="status-right" data-admin-only>
         <span id="footerDirectory">输出：captures</span>
         <span class="build-label">HIKROBOT CAPTURE v1.0</span>
       </div>
     </footer>
   </div>
 
-  <div class="mapping-modal-backdrop" id="cameraMappingModal" hidden role="dialog" aria-modal="true" aria-labelledby="cameraMappingTitle">
+  <div class="mapping-modal-backdrop" id="cameraMappingModal" data-admin-only hidden role="dialog" aria-modal="true" aria-labelledby="cameraMappingTitle">
     <div class="mapping-modal panel">
       <header class="mapping-modal-head">
         <div>
@@ -1119,7 +1165,36 @@
     </article>
   </template>
 
-  <dialog id="trainingReview" class="training-review" aria-labelledby="trainingTitle" aria-describedby="trainingHelp">
+  <dialog class="admin-login" id="adminLoginDialog" aria-labelledby="adminLoginTitle" aria-describedby="adminLoginHelp">
+    <form id="adminLoginForm" autocomplete="off">
+      <h2 id="adminLoginTitle">管理员调试</h2>
+      <p id="adminLoginHelp">可调整相机、展开和检测参数。15 分钟无操作后自动上锁。</p>
+      <p id="adminSetupHint" hidden>首次使用，请先由现场负责人在部署目录双击「设置管理员密码.bat」。</p>
+      <label for="adminPassword">管理员密码</label>
+      <input id="adminPassword" type="password" required minlength="1" maxlength="10" placeholder="1 至 10 个字符" autofocus autocomplete="off" aria-describedby="adminSetupHint adminLoginError">
+      <p id="adminLoginError" role="alert"></p>
+      <div class="login-actions">
+        <button type="button" id="adminLoginCancel">取消</button>
+        <button type="submit" id="adminLoginSubmit">进入调试</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="pipeHistoryApplyDialog" data-admin-only class="training-review" aria-labelledby="pipeHistoryApplyTitle" aria-describedby="pipeHistoryApplyHelp">
+    <h2 id="pipeHistoryApplyTitle">用调试结果覆盖原判定？</h2>
+    <p id="pipeHistoryApplyHelp">系统会先备份原判定和展开图，再更新本批次的检测结果、展开图、归档分类和日报。四路原图和生产公差不变。</p>
+    <dl>
+      <dt>采集批次</dt><dd id="pipeHistoryApplyBatch"></dd>
+      <dt>原判定</dt><dd id="pipeHistoryApplyOld"></dd>
+      <dt>调试结果</dt><dd id="pipeHistoryApplyNew"></dd>
+    </dl>
+    <div class="training-actions">
+      <button type="button" id="pipeHistoryApplyCancel" autofocus>保留原判定</button>
+      <button type="button" id="pipeHistoryApplyConfirm">确认覆盖</button>
+    </div>
+  </dialog>
+
+  <dialog id="trainingReview" data-admin-only class="training-review" aria-labelledby="trainingTitle" aria-describedby="trainingHelp">
     <h2 id="trainingTitle">人工审核 · 保存训练样本</h2>
     <p id="trainingHelp">请按实际检查结果选择。仅保存副本，原检测结果保持不变。</p>
     <dl>
@@ -1133,7 +1208,99 @@
     </div>
   </dialog>
 
+  <dialog id="roundDialog" class="round-dialog" aria-labelledby="roundTitle" data-admin-only>
+    <header class="rc-head">
+      <h2 id="roundTitle">圆管相机标定</h2>
+      <nav aria-label="标定操作">
+        <button id="rcNew" type="button" aria-pressed="true">录入标定</button>
+        <button id="rcSaved" type="button" aria-pressed="false">标定库 <span id="rcTotal">0</span></button>
+      </nav>
+      <button type="button" id="rcClose" aria-label="关闭圆管标定">×</button>
+    </header>
+    <form id="rcForm">
+      <div class="rc-scroll">
+        <div id="rcEditor">
+          <div class="rc-config">
+            <label>标定名称<input id="rcName" required maxlength="60" autocomplete="off" placeholder="例如：Φ32 圆管 · 1 号线"></label>
+            <label>公称外径 <small>mm，选填</small><input id="rcDiameter" type="number" step="any" min="0.01" placeholder="仅作规格标记"></label>
+            <fieldset class="rc-mode"><legend>录入方式</legend>
+              <div class="rc-switch">
+                <label><input type="radio" name="mode" value="calibration" checked><span>仅录标定</span></label>
+                <label><input type="radio" name="mode" value="both"><span>同步录模板</span></label>
+              </div>
+            </fieldset>
+          </div>
+          <section id="rcPreview" aria-label="标定成像预览">
+            <div class="rc-film-tools">
+              <h3>成像预览</h3>
+              <span id="rcOrigin"></span>
+              <span id="rcPipe"></span>
+              <select id="rcSavedSource" aria-label="查看方案的来源样管" hidden></select>
+              <span id="rcDimensions"></span>
+              <div id="rcViewsBar" role="group" aria-label="样管成像视角">
+                <button type="button" id="rcLive" data-view="live" hidden>实时</button>
+                <button type="button" data-view="panorama" aria-pressed="true">展开图</button>
+                <button type="button" data-view="0">0°</button>
+                <button type="button" data-view="90">90°</button>
+                <button type="button" data-view="180">180°</button>
+                <button type="button" data-view="270">270°</button>
+              </div>
+              <button type="button" id="rcZoom" disabled>原大</button>
+            </div>
+            <div id="rcStage" tabindex="0" aria-label="样管横向预览，原大时可拖动查看细节">
+              <div id="rcFilm" hidden></div>
+              <div id="rcMonitor" hidden></div>
+              <div id="rcNotice" role="status"><span></span><button type="button" class="rc-plain" id="rcRetry" hidden>重试</button></div>
+            </div>
+          </section>
+          <div class="rc-grid">
+            <section class="rc-samples">
+              <div class="rc-heading"><h3>样管数据</h3><span id="rcCount">已采用 0 / 0 组</span><button type="button" id="rcReset" class="rc-plain">清空</button></div>
+              <div class="rc-line">
+                <label for="rcBatch">连续采集</label>
+                <input id="rcBatch" type="number" min="1" max="20" step="1" value="3" aria-label="连续采集组数"><span>组</span>
+                <button type="button" id="rcStart">开始采集</button>
+              </div>
+              <div class="rc-line"><select id="rcSource" aria-label="选择当前或历史样管"></select><button type="button" id="rcViewSource" class="rc-plain">看图</button><button type="button" id="rcAdd">加入本轮</button></div>
+              <p class="rc-caption" id="rcCaptureHint" aria-live="polite">每根样管触发一次，达到指定组数后自动停采。</p>
+              <div id="rcSamples" class="rc-tray"></div>
+              <p class="rc-caption">建议送入 3 至 5 根同规格合格样管。系统按四路宽度、相位和透视筛选，取一致组的中位数。</p>
+            </section>
+            <section class="rc-params">
+              <div class="rc-heading"><h3>四路光学参数</h3>
+                <div class="rc-switch rc-compact">
+                  <label><input type="radio" name="method" value="median" checked><span>推荐值</span></label>
+                  <label><input type="radio" name="method" value="manual"><span>手动输入</span></label>
+                </div>
+              </div>
+              <table class="rc-values"><thead><tr><th>相机</th><th>成像宽度 <small>px</small></th><th>相位 <small>px</small></th></tr></thead><tbody id="rcViews"></tbody></table>
+              <div class="rc-pair">
+                <label>透视系数<input id="rcPerspective" type="number" step="any" min="0.04" max="0.25" required placeholder="0.04 – 0.25"></label>
+                <label>展开灰度<select id="rcSurface"><option value="raw">原始灰度</option><option value="lut">按配方调整</option></select></label>
+              </div>
+              <div class="rc-heading rc-scale"><span id="rcGrid"></span><button type="button" id="rcSeed" class="rc-plain" hidden>填入工位参考</button></div>
+              <p id="rcMethodHint" class="rc-caption"></p>
+            </section>
+          </div>
+          <div id="rcLink" class="rc-pair" hidden>
+            <label>模板样管<select id="rcTemplateSource"></select></label>
+            <label>合格样管模板名<input id="rcTemplateName" maxlength="60" placeholder="例如：Φ32 六孔" autocomplete="off"></label>
+            <p class="rc-caption">标定使用所有采纳组，孔位模板只取选中的一根。保存成功后切换到新模板。</p>
+          </div>
+          <label class="rc-exclusions" id="rcExcludeBox" hidden><input type="checkbox" id="rcExclude">我已核对未采用的样本，同意排除后保存</label>
+        </div>
+        <section id="rcLibrary" hidden><h3>已保存的标定方案</h3><p class="rc-caption">同规格可复用。可在「模板录入」中关联方案，已关联的方案不能直接删除。</p><div id="rcProfiles"></div></section>
+      </div>
+      <footer class="rc-footer">
+        <p id="rcMessage" role="status"></p>
+        <button id="rcCancel" type="button">关闭</button>
+        <button id="rcSubmit" type="submit" class="rc-primary" disabled>保存标定</button>
+      </footer>
+    </form>
+  </dialog>
+
   <script src="app.js"></script>
+  <script src="round_calibration_ui.js"></script>
   <script src="pipe_inspection_ui.js"></script>
   <script src="daily_stats_ui.js"></script>
 </body>

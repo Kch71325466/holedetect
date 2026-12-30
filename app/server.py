@@ -16,8 +16,9 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from admin_access import AdminAccess, IDLE_SECONDS
 from hikrobot_camera import HikRobotService
-from pipe_inspection import PipeInspection, PipelineCoordinator, _normalize_archived_result
+from pipe_inspection import DEBUG_TEMPLATE_ID, PipeInspection, PipelineCoordinator, _normalize_archived_result
 from voice_announcer import VoiceAnnouncer
 
 try:
@@ -27,6 +28,13 @@ except Exception:
     pass
 
 ROOT = Path(__file__).resolve().parent
+ADMIN = AdminAccess()
+CONSOLE_API = 2  # Checked before the launcher reuses an already-running console.
+WEB_ASSETS = {
+    "/", "/index.html", "/daily.html", "/inspection.html",
+    "/app.js", "/pipe_inspection_ui.js", "/daily_stats_ui.js", "/round_calibration_ui.js", "/round_calibration.css",
+    "/styles.css", "/inspection.css", "/daily_stats.css",
+}
 SERVICE = HikRobotService()
 INSPECTION = PipeInspection(ROOT / "inspection_settings.json")
 VOICE = VoiceAnnouncer(ROOT / "voice_settings.json")
@@ -53,6 +61,21 @@ def find_available_port(preferred: int, attempts: int = 20) -> int:
                 continue
             return port
     raise OSError(f"端口 {preferred}-{preferred + attempts - 1} 均被占用")
+
+
+def _operator_write_allowed(path: str, body: dict) -> bool:
+    # Config is shared with the admin backend selector: allow only one production
+    # operation per request. PipeInspection.configure validates each tolerance.
+    if path == "/api/inspection/config":
+        if set(body) == {"tolerances"}:
+            return isinstance(body["tolerances"], dict) and bool(body["tolerances"])
+        template = body.get("active_template")
+        return (set(body) == {"active_template"} and isinstance(template, str)
+                and template not in ("", DEBUG_TEMPLATE_ID))
+    return path in {
+        "/api/inspection/enabled", "/api/inspection/templates",
+        "/api/inspection/sample-capture/start", "/api/inspection/sample-capture/stop",
+    }
 
 
 class CaptureHandler(http.server.SimpleHTTPRequestHandler):
@@ -98,11 +121,45 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
         except Exception:
             raise ValueError("请求 JSON 格式错误")
 
+    def send_head(self):
+        # SimpleHTTPRequestHandler otherwise exposes configs, source and archives (including HEAD).
+        if self.path.split("?", 1)[0] not in WEB_ASSETS:
+            self.send_error(404)
+            return None
+        return super().send_head()
+
+    def _is_admin(self) -> bool:
+        return ADMIN.authorized(self.headers.get("X-Admin-Token", ""),
+                                active=self.headers.get("X-Admin-Active") == "1")
+
+    def send_inspection_state(self, state: dict, admin: bool, **extra) -> None:
+        if not admin:
+            state = {key: state[key] for key in (
+                "enabled", "recording", "active_template", "templates", "round_profiles", "tolerances", "error",
+            )}
+        self.send_json({"ok": True, "state": state, "mode": SERVICE.mode,
+                        "sample_capture": COORDINATOR.sample_capture_state(), **extra})
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        admin = self._is_admin()
+        if not admin and (self.headers.get("X-Admin-Token") or
+                          path in ("/api/camera-mapping", "/api/inspection/storage", "/api/audio/settings") or
+                          path.startswith(("/api/preview/", "/api/camera-xml/"))):
+            self.send_error_json("请重新登录管理员调试", status=401)
+            return
         if path == "/api/state":
-            self.send_json({"ok": True, "state": SERVICE.get_state()})
+            state = SERVICE.get_state()
+            if not admin:
+                # The line needs the result feed, not camera configs, device identities or logs.
+                state = {key: state[key] for key in (
+                    "mode", "sdk_ready", "line0_armed", "line0_capturing", "pipe_count", "latest_unwrapped",
+                    "save_pipe_id", "save_phase", "output_path", "cameras",
+                )}
+                state["cameras"] = [{"status": cam["status"]} for cam in state["cameras"]]
+                state["admin_configured"] = ADMIN.path.is_file()
+            self.send_json({"ok": True, "console_api": CONSOLE_API, "state": state})
             return
         if path == "/api/camera-mapping":
             query = parse_qs(parsed.query)
@@ -121,12 +178,7 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_error_json(str(exc), status=500)
             return
         if path == "/api/inspection":
-            self.send_json({
-                "ok": True,
-                "state": INSPECTION.state(),
-                "mode": SERVICE.mode,
-                "sample_capture": COORDINATOR.sample_capture_state(),
-            })
+            self.send_inspection_state(INSPECTION.state(), admin)
             return
         if path == "/api/inspection/storage":
             self.send_json({"ok": True, "storage": INSPECTION.storage_state()})
@@ -199,7 +251,10 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                     return
                 if len(parts) == 2 and parts[1] == "image.png":
                     folder_name = unquote(parts[0])
-                    payload, meta = INSPECTION.get_history_image(SERVICE.output_dir(create=False), folder_name)
+                    replay_id = parse_qs(parsed.query, keep_blank_values=True).get("replay", [None])[0]
+                    payload, meta = INSPECTION.get_history_image(
+                        SERVICE.output_dir(create=False), folder_name, replay_id=replay_id,
+                    )
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
                     self.send_header("Content-Length", str(len(payload)))
@@ -290,6 +345,7 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
             state = SERVICE.get_state()
             self.send_json({
                 "ok": True,
+                "console_api": CONSOLE_API,
                 "sdk_ready": state["sdk_ready"],
                 "sdk_version": state["sdk_version"],
                 "camera_count": len([camera for camera in state["cameras"] if camera["status"] == "online"]),
@@ -331,6 +387,7 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Frame-Width", str(info.get("width", "")))
             self.send_header("X-Frame-Height", str(info.get("height", "")))
+            self.send_header("X-Frame-Captured-At", str(info.get("captured_at") or 0))
             self.end_headers()
             self.wfile.write(data)
             return
@@ -340,6 +397,26 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             body = self.read_json()
+            if path == "/api/admin/login":
+                password = body.get("password")
+                if not isinstance(password, str) or not password:
+                    raise ValueError("请输入管理员密码")
+                try:
+                    token = ADMIN.login(password)
+                except PermissionError as exc:
+                    self.send_error_json(str(exc), status=401)
+                    return
+                self.send_json({"ok": True, "token": token, "idle_seconds": IDLE_SECONDS})
+                return
+            if path == "/api/admin/logout":
+                ADMIN.logout(self.headers.get("X-Admin-Token", ""))
+                self.send_json({"ok": True})
+                return
+
+            admin = self._is_admin()
+            if not admin and not _operator_write_allowed(path, body):
+                self.send_error_json("请先登录管理员调试", status=401)
+                return
             if path == "/api/audio/settings":
                 audio_state = VOICE.configure(
                     enabled=body.get("enabled"),
@@ -368,12 +445,7 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                     raise RuntimeError("正在等待采集模板样管，请先取消采集后再修改设置")
                 state = INSPECTION.configure(backend=body.get("backend"), tolerances=body.get("tolerances"),
                                              active_template=body.get("active_template"))
-                self.send_json({
-                    "ok": True,
-                    "state": state,
-                    "mode": SERVICE.mode,
-                    "sample_capture": COORDINATOR.sample_capture_state(),
-                })
+                self.send_inspection_state(state, admin)
                 return
             if path == "/api/inspection/storage":
                 storage = INSPECTION.configure_storage(
@@ -390,68 +462,59 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
             if path == "/api/inspection/enabled":
                 enabled = body.get("enabled")
                 warning = INSPECTION.check_inference_ready() if enabled is True else ""
-                state = COORDINATOR.set_enabled(enabled)
-                self.send_json({
-                    "ok": True,
-                    "warning": warning,
-                    "state": state,
-                    "mode": SERVICE.mode,
-                    "sample_capture": COORDINATOR.sample_capture_state(),
-                })
+                state = COORDINATOR.set_enabled(enabled, allow_debug=admin)
+                self.send_inspection_state(state, admin, warning=warning)
                 return
-            if path == "/api/inspection/sample-capture/start":
-                sample_state = COORDINATOR.start_sample_capture()
-                self.send_json({
-                    "ok": True,
-                    "state": INSPECTION.state(),
-                    "mode": SERVICE.mode,
-                    "sample_capture": sample_state,
-                })
+            if path in ("/api/inspection/sample-capture/start", "/api/inspection/sample-capture/stop"):
+                if path.endswith("/start"):
+                    COORDINATOR.start_sample_capture()
+                else:
+                    COORDINATOR.stop_sample_capture()
+                self.send_inspection_state(INSPECTION.state(), admin)
                 return
-            if path == "/api/inspection/sample-capture/stop":
-                sample_state = COORDINATOR.stop_sample_capture()
-                self.send_json({
-                    "ok": True,
-                    "state": INSPECTION.state(),
-                    "mode": SERVICE.mode,
-                    "sample_capture": sample_state,
-                })
+            if path == "/api/inspection/round-calibration/preview":
+                png, source = COORDINATOR.calibration_preview(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("X-Calibration-Source", source)
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
+                return
+            if path == "/api/inspection/round-calibration":
+                calibration = COORDINATOR.calibration_action(body)
+                self.send_inspection_state(INSPECTION.state(), admin, calibration=calibration)
                 return
             if path == "/api/inspection/templates":
                 if COORDINATOR.is_sample_capturing():
                     raise RuntimeError("正在等待采集模板样管，请等待采图完成或先取消采集")
+                link = body.get("calibration", "auto")
+                options = {} if link == "auto" else {"calibration": link}
                 folder_name = body.get("folder_name")
                 if isinstance(folder_name, str) and folder_name:
                     state = INSPECTION.record_template_from_history(
-                        body.get("name"), SERVICE.output_dir(create=False), folder_name
+                        body.get("name"), SERVICE.output_dir(create=False), folder_name, **options
                     )
                 else:
                     pipe_id = body.get("pipe_id")
                     if not isinstance(pipe_id, str) or not pipe_id:
                         raise ValueError("请先采集样管或选择一条历史记录")
-                    try:
-                        png, info = SERVICE.get_latest_unwrapped(pipe_id)
-                    except (RuntimeError, FileNotFoundError) as exc:
-                        raise RuntimeError("当前展开图已更新，请重新确认样管") from exc
-                    state = INSPECTION.record_template(body.get("name"), png, info)
+                    if link not in ("auto", "off"):
+                        png, info = COORDINATOR.calibration_source(pipe_id)
+                    else:
+                        try:
+                            png, info = SERVICE.get_latest_unwrapped(pipe_id)
+                        except (RuntimeError, FileNotFoundError) as exc:
+                            raise RuntimeError("当前展开图已更新，请重新确认样管") from exc
+                    state = INSPECTION.record_template(body.get("name"), png, info, **options)
                 COORDINATOR.clear_sample_capture_result()
-                self.send_json({
-                    "ok": True,
-                    "state": state,
-                    "mode": SERVICE.mode,
-                    "sample_capture": COORDINATOR.sample_capture_state(),
-                })
+                self.send_inspection_state(state, admin)
                 return
             if path == "/api/inspection/templates/delete":
                 if COORDINATOR.is_sample_capturing():
                     raise RuntimeError("正在等待采集模板样管，请先取消采集后再删除模板")
                 state = INSPECTION.delete_template(body.get("template_id"))
-                self.send_json({
-                    "ok": True,
-                    "state": state,
-                    "mode": SERVICE.mode,
-                    "sample_capture": COORDINATOR.sample_capture_state(),
-                })
+                self.send_inspection_state(state, admin)
                 return
             if path == "/api/inspection/training-samples":
                 state = SERVICE.get_state()
@@ -473,6 +536,32 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                     Path(state["output_path"]), name, body.get("verdict"), captured_at=stamp,
                 )
                 self.send_json({"ok": True, **sample})
+                return
+            if path == "/api/inspection/history/replay":
+                if COORDINATOR.is_sample_capturing():
+                    raise RuntimeError("请先完成或取消样管采集，再调试历史记录")
+                trial = INSPECTION.replay_history(
+                    SERVICE.output_dir(create=False), body.get("folder_name"), SERVICE.unwrap_history,
+                    captured_at=body.get("captured_at"), unwrap_size=body.get("unwrap_size"),
+                    tolerances=body.get("tolerances"),
+                )
+                self.send_json({"ok": True, "replay": trial})
+                return
+            if path == "/api/inspection/history/replay/apply":
+                if body.get("confirmed") is not True:
+                    raise ValueError("请先确认是否覆盖原判定")
+                if (COORDINATOR.is_sample_capturing() or SERVICE.mode == "acquisition"
+                        or SERVICE.save_phase not in ("idle", "completed", "failed")):
+                    raise RuntimeError("请先停止采集并等待归档完成，再覆盖原判定")
+                root = SERVICE.output_dir(create=False)
+                record, old_folder, info = INSPECTION.apply_history_replay(
+                    root, body.get("folder_name"), body.get("replay_id"),
+                )
+                SERVICE.update_archived_folder(
+                    record["pipe_id"], old_folder, root / record["relative_path"], record["category_dir"],
+                    revised_unwrapped=info,
+                )
+                self.send_json({"ok": True, "record": record})
                 return
             if path == "/api/inspection/history/open-folder":
                 folder_name = body.get("folder_name") or body.get("pipe_id") or ""

@@ -19,6 +19,8 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -26,6 +28,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+from tube_unwrap.calibration_draft import (
+    MAX_SAMPLES, STATION_PROFILE_PREFIX, CalibrationDraft, compatible, observation, profile_history, read_reference,
+)
+from tube_unwrap.ring_alignment import AUTO_RING_CALIBRATION_ID, ProjectionReference
+from tube_unwrap.round_calibration import RoundHistory, enrolled_references
 from unwrap_output import CLIPPED_FACES_ID, OUTLINE_REVIEW_ID, OUTLINE_REVIEW_MESSAGE
 
 
@@ -42,6 +49,7 @@ VERDICT_CATEGORY_DIRS = (
 )
 _STATUS_TO_CATEGORY_DIR = dict(VERDICT_CATEGORY_DIRS)
 TRAINING_DIR = "训练样本"
+RAW_CAMERA_FILES = ("cam_0.png", "cam_90.png", "cam_180.png", "cam_270.png")
 # Read old category trees in place. New archives use the two verdict directories.
 _CATEGORY_DIR_NAMES = frozenset(_STATUS_TO_CATEGORY_DIR.values()) | {"模板未匹配", "待复核", "检测失败"}
 _DEFECT_LABELS = (
@@ -280,6 +288,7 @@ def build_verdict_guidance(result: dict) -> str:
         review_guides = {
             "clipped_tail": "四路画面未完整拍到管尾。请检查采集结束时机和尾部延时，重新采集整管。",
             "phase_calibration_mismatch": "请停止流水线，使用当前相机相位标定重新采集一根合格样管并录入模板。",
+            "round_calibration_mismatch": "请核对管径和所选模板。新规格请先用合格样管录入圆管标定；同规格请检查相机位置与轮廓。",
             "queue_busy": "检测排队繁忙导致该批次跳过自动判定；请人工核验展开图，若频繁出现请拉大送管间隔或改用 GPU / TensorRT 推理。",
             "insufficient_template_holes": "当前模板少于 3 个孔洞无法可靠对齐，请核查样管分割结果并重新录入合格模板。",
             "insufficient_holes": "检出孔洞少于 3 个；请排查是否为空管、严重漏冲、光照/曝光异常导致漏检，或送入了少孔型号钢管。",
@@ -334,6 +343,37 @@ def _debug_verdict(detection: dict) -> dict:
         "findings": findings,
         "alignment": None,
     }
+
+
+def _round_projection(info: dict) -> dict:
+    if info.get("phase_calibration_id") != AUTO_RING_CALIBRATION_ID:
+        return {}
+    localization = info.get("body_localization")
+    projection = localization.get("projection") if isinstance(localization, dict) else None
+    return projection if isinstance(projection, dict) else {}
+
+
+def _needs_round_rebuild(info: dict, *, require_round: bool) -> bool:
+    phase = info.get("phase_calibration_id")
+    if phase == AUTO_RING_CALIBRATION_ID:
+        return not _round_projection(info).get("strategy")
+    # Old captures may have no phase or just a review image. Only an explicit
+    # round calibration may try the raw frames; never trust that old panorama.
+    return require_round and phase in (None, "", OUTLINE_REVIEW_ID)
+
+
+def _round_compatible(template: dict, info: dict) -> bool:
+    # auto-ring-v1 describes the coordinate convention, NOT a diameter.
+    projection = _round_projection(info)
+    if profile_id := template.get("round_profile_id"):
+        return projection.get("applied") is True and profile_id in projection.get("history_sources", ())
+    if template.get("round_calibration"):
+        return (projection.get("applied") is True
+                and projection.get("reference") == template["round_calibration"]["id"]
+                and template["pipe_id"] in projection.get("history_sources", ()))
+    # A size previously rejected by the station can be viewed/enrolled but
+    # must not be released under an unverified legacy template.
+    return not projection.get("requires_round_template", False)
 
 
 def _find_matching_template(detection: dict, active_template: dict, other_templates: list[dict], limits: dict) -> dict | None:
@@ -878,6 +918,26 @@ def _read_capture_meta(folder: Path) -> dict:
         return {}
 
 
+def _uninspected_round_sources(root: Path) -> list[dict]:
+    """Include sample captures that intentionally have no production verdict."""
+    folders = iter_managed_batch_dirs(root, require_inspection=False)
+    sources = []
+    for folder in sorted(folders, key=lambda f: f.name, reverse=True):
+        if folder.name.startswith("incomplete_") or (folder / "inspection.json").is_file():
+            continue
+        meta = _read_capture_meta(folder)
+        if not meta or meta.get("complete") is False or meta.get("failure_reason"):
+            continue
+        info = meta.get("unwrapped")
+        if not isinstance(info, dict) or info.get("phase_calibration_id") not in (
+                AUTO_RING_CALIBRATION_ID, None, "", OUTLINE_REVIEW_ID):
+            continue
+        sources.append({"pipe_id": meta.get("pipe_id") or folder.name, "folder_name": folder.name})
+        if len(sources) >= 300:
+            break
+    return sources
+
+
 def _png_dimensions(png: bytes) -> tuple[int | None, int | None]:
     if len(png) >= 24 and png[:8] == b"\x89PNG\r\n\x1a\n" and png[12:16] == b"IHDR":
         width, height = struct.unpack(">II", png[16:24])
@@ -957,6 +1017,33 @@ def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_
     }
 
 
+@dataclass(frozen=True)
+class _ReplayPreview:
+    token: str
+    folder: Path
+    signature: tuple
+    png: bytes
+    info: dict
+    result: dict
+    tolerances: dict
+
+
+def _replay_signature(folder: Path) -> tuple:
+    """Detect a changed/replaced batch between reading the frames and operator confirmation."""
+    stamps = []
+    for name in ("inspection.json", "capture.json", "unwrapped.png", *RAW_CAMERA_FILES):
+        path = folder / name
+        if path.is_symlink():
+            raise ValueError(f"{name} 不能使用符号链接")
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            stamps.append(None)
+        else:
+            stamps.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    return tuple(stamps)
+
+
 class PipeInspection:
     def __init__(self, index: Path, url: str | None = None):
         self.index = index
@@ -969,18 +1056,23 @@ class PipeInspection:
         self._running = 0
         self._closed = False
         self._recording = False
+        self._replaying = False
+        self._replay: _ReplayPreview | None = None
         self._results = OrderedDict()
         self._history_lock = threading.Lock()
         self._history_cache: OrderedDict[str, tuple[tuple[int, int, int, bool], dict]] = OrderedDict()
         self._folder_path_index: OrderedDict[str, Path] = OrderedDict()
         self._archive_move_lock = threading.Condition()
-        self._training_copies: set[Path] = set()
+        self._archive_readers: set[Path] = set()
         self.on_result_ready = None
+        self.unwrap_sample = None
         # This virtual template has no image, fixed dimensions or phase calibration.
         self._templates = {DEBUG_TEMPLATE_ID: {
             "id": DEBUG_TEMPLATE_ID, "name": "默认调试模板", "pipe_id": "",
             "width": None, "height": None, "holes": [],
         }}
+        self._round_history: RoundHistory = ()
+        self._round_profiles = {}
         self._active = DEBUG_TEMPLATE_ID
         self._backend = "cpu"
         self._limits = _tolerances({})
@@ -1001,6 +1093,11 @@ class PipeInspection:
                    or not isinstance(item["holes"], list) or not item["holes"]
                    for item in templates.values()):
                 raise ValueError("模板内容无效")
+            profiles = saved.get("round_profiles", {})
+            if not isinstance(profiles, dict) or not all(isinstance(v, dict) for v in profiles.values()):
+                raise ValueError("圆管标定库格式无效")
+            self._round_history = profile_history(profiles, templates.values()) + enrolled_references(templates.values())
+            self._round_profiles = profiles
             self._templates.update(templates)
             self._active = active if templates else DEBUG_TEMPLATE_ID
             self._backend, self._limits = backend, limits
@@ -1047,11 +1144,14 @@ class PipeInspection:
                 "tolerances": dict(self._limits),
                 "classified_storage": self._storage_state_locked(),
                 "active_template": self._active,
+                "round_profiles": [{"id": k, "name": v["name"]} for k, v in self._round_profiles.items()],
                 "templates": [
                     {
                         **{key: item[key] for key in ("id", "name", "pipe_id")},
                         "builtin": item["id"] == DEBUG_TEMPLATE_ID,
                         "hole_count": len(item["holes"]),
+                        "has_round_calibration": bool(item.get("round_calibration") or item.get("round_profile_id")),
+                        "round_profile_id": item.get("round_profile_id"),
                         "width": item.get("width"),
                         "height": item.get("height"),
                         "cut_x": item.get("cut_x", 0),
@@ -1064,9 +1164,47 @@ class PipeInspection:
                 "error": self._load_error,
             }
 
-    def _save_settings(self, templates, active, backend, limits, storage=None):
+    def round_references(self) -> RoundHistory:
+        # Immutable snapshot. The capture thread never reads settings from disk
+        # or waits on the inspection lock while holding the camera's unwrap lock.
+        history = self._round_history
+        if self._enabled or self._replaying:
+            bound = self._templates.get(self._active, {}).get("round_profile_id")
+            if bound:
+                return tuple(row for row in history if row[0] == bound)
+        # The named archive of the optical recipe is not an independent vote.
+        return tuple(row for row in history if not row[0].startswith(STATION_PROFILE_PREFIX))
+
+    def calibration_catalog(self):
+        with self._condition:
+            return [dict(deepcopy(item), templates=[t["name"] for t in self._templates.values()
+                                                   if t.get("round_profile_id") == key])
+                    for key, item in self._round_profiles.items()]
+
+    def _with_profile(self, profile):
+        if any(row["name"] == profile["name"] for row in self._round_profiles.values()):
+            raise ValueError("标定名称已存在，请更换名称")
+        return {**self._round_profiles, profile["id"]: deepcopy(profile)}
+
+    def change_profile(self, *, create=None, remove=None):
+        with self._condition:
+            if self._enabled or self.is_busy():
+                raise RuntimeError("请先停止检测并等当前任务完成后再修改标定")
+            if create is not None:
+                profiles = self._with_profile(create)
+            else:
+                if not isinstance(remove, str) or remove not in self._round_profiles:
+                    raise ValueError("所选标定不存在")
+                if any(t.get("round_profile_id") == remove for t in self._templates.values()):
+                    raise ValueError("仍有模板关联此标定，不能删除")
+                profiles = {k: v for k, v in self._round_profiles.items() if k != remove}
+            self._save_settings(self._templates, self._active, self._backend, self._limits, profiles=profiles)
+
+    def _save_settings(self, templates, active, backend, limits, storage=None, *, profiles=None):
         if self._load_error:
             raise RuntimeError(self._load_error)
+        profiles = self._round_profiles if profiles is None else profiles
+        history = profile_history(profiles, templates.values()) + enrolled_references(templates.values())
         next_storage = dict(self._storage if storage is None else storage)
         try:
             _write_json(
@@ -1077,12 +1215,14 @@ class PipeInspection:
                     "backend": backend,
                     "tolerances": limits,
                     "classified_storage": next_storage,
+                    "round_profiles": profiles,
                 },
             )
         except OSError as exc:
             raise RuntimeError(f"保存模板或检测设置失败，{exc}") from exc
         self._templates, self._active, self._backend, self._limits = templates, active, backend, limits
         self._storage = next_storage
+        self._round_profiles, self._round_history = profiles, history
 
     def configure_storage(
         self,
@@ -1110,25 +1250,30 @@ class PipeInspection:
             self._save_settings(self._templates, self._active, self._backend, self._limits, next_storage)
             return self._storage_state_locked()
 
-    def classify_archive_folder(self, archive_root: Path, folder: Path, result: dict) -> tuple[Path, str]:
+    def classify_archive_folder(self, archive_root: Path, folder: Path, result: dict, *,
+                                reclassify: bool = False) -> tuple[Path, str]:
         """Move a completed pipe archive folder into its verdict category directory under archive_root."""
         with self._condition:
             storage_cfg = dict(self._storage)
         subparts = category_subparts_for_result(result, storage_cfg, folder=folder)
-        if not subparts:
+        if not subparts and not reclassify:
             return Path(folder), ""
 
         root = Path(archive_root)
         src = Path(folder)
         category_rel = "/".join(subparts)
         with self._archive_move_lock:
-            if self._training_copies:
+            if self._archive_readers:
                 source = src.resolve()
-                self._archive_move_lock.wait_for(lambda: source not in self._training_copies)
+                self._archive_move_lock.wait_for(lambda: source not in self._archive_readers)
             if not src.is_dir() or src.is_symlink():
                 return src, ""
             target_parent = root.joinpath(*subparts)
+            if reclassify and (target_parent.resolve() != target_parent or not target_parent.is_relative_to(root)):
+                raise ValueError("归档目标目录无效，请检查分类设置")
             target = target_parent / src.name
+            if reclassify and target != src and (target.exists() or target.is_symlink()):
+                raise RuntimeError("目标分类目录已有同名批次，无法覆盖原判定")
             try:
                 if src.resolve() == target.resolve():
                     self._remember_folder_path(target)
@@ -1185,6 +1330,8 @@ class PipeInspection:
 
     def configure(self, *, backend=None, tolerances=None, active_template=None):
         with self._condition:
+            if self._replaying:
+                raise RuntimeError("正在调试历史记录，请完成后再修改设置")
             if self._enabled or self._recording:
                 raise RuntimeError("请在流水线停止且模板录入结束后修改设置")
             backend = self._backend if backend is None else backend
@@ -1222,10 +1369,14 @@ class PipeInspection:
             return "未确认全部表面缺陷模型就绪，检测可能遗漏表面缺陷，请核对推理服务。"
         return ""
 
-    def set_enabled(self, enabled):
+    def set_enabled(self, enabled, *, allow_debug=True):
         if type(enabled) is not bool:
             raise ValueError("流水线开关必须为布尔值")
         with self._condition:
+            if enabled and not allow_debug and self._active == DEBUG_TEMPLATE_ID:
+                raise RuntimeError("请先选择生产模板，调试模板仅限管理员使用")
+            if enabled and self._replaying:
+                raise RuntimeError("正在调试历史记录，请完成后再开启流水线检测")
             if enabled and (not self._active or self._load_error or self._recording or self._closed):
                 raise RuntimeError(self._load_error or "请先录入并选择模板")
             self._enabled = enabled
@@ -1301,7 +1452,7 @@ class PipeInspection:
         with self._condition:
             if self._load_error:
                 raise RuntimeError(self._load_error)
-            if self._enabled or self._recording or self._running or self._closed:
+            if self._enabled or self.is_busy():
                 raise RuntimeError("请停止流水线并等待当前检测完成后删除模板")
             if template_id not in self._templates:
                 raise ValueError("所选模板不存在")
@@ -1316,9 +1467,9 @@ class PipeInspection:
 
     def is_busy(self) -> bool:
         with self._condition:
-            return bool(self._running or self._recording or self._closed)
+            return bool(self._running or self._recording or self._replaying or self._closed)
 
-    def record_template(self, name, png, info):
+    def record_template(self, name, png, info, *, calibration="auto", new_profile=None):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60:
             raise ValueError("模板名称需要 1 至 60 个字符")
         if not info.get("pipe_id") or info["pipe_id"].startswith("incomplete_"):
@@ -1330,10 +1481,22 @@ class PipeInspection:
         with self._condition:
             if self._load_error:
                 raise RuntimeError(self._load_error)
-            if self._enabled or self._recording or self._running or self._closed:
+            if self._enabled or self.is_busy():
                 raise RuntimeError("请停止流水线并等待当前检测完成后录入模板")
             if any(t["name"] == name.strip() for t in self._templates.values()):
                 raise ValueError("模板名称已存在")
+            profiles = self._round_profiles
+            if new_profile is not None:
+                profiles = self._with_profile(new_profile)
+                calibration = new_profile["id"]
+            projection = _round_projection(info)
+            if calibration == "off" and projection.get("requires_round_template"):
+                raise ValueError("此规格需先确认标定，请关联已有方案或同步录入")
+            if calibration not in ("auto", "off"):
+                if not isinstance(calibration, str) or calibration not in profiles:
+                    raise ValueError("所选标定不存在，请刷新标定列表")
+                if not compatible(observation(info), read_reference(profiles[calibration]["reference"])):
+                    raise ValueError("当前样管与所选方案的管径或相位不一致，不能关联")
             backend = self._backend
             self._recording = True
         try:
@@ -1349,6 +1512,12 @@ class PipeInspection:
                 raise RuntimeError("对齐模板至少需要 3 个孔洞，请核对样管与分割结果")
             template_id = uuid.uuid4().hex
             template = dict(detection, id=template_id, name=name.strip(), pipe_id=info["pipe_id"], surface_image=True)
+            if calibration not in ("auto", "off"):
+                template["round_profile_id"] = calibration
+            elif calibration == "auto" and projection.get("strategy"):
+                if not projection.get("sample"):
+                    raise RuntimeError("圆管轮廓或相邻画面重叠不足，不能保存标定，请重新采集合格样管")
+                template["round_calibration"] = deepcopy(projection["sample"])
             image_path = self._template_image_path(template_id)
             image_path.parent.mkdir(parents=True, exist_ok=True)
             handle = image_path.open("xb")
@@ -1356,7 +1525,8 @@ class PipeInspection:
                 with handle:
                     handle.write(png)
                 with self._condition:
-                    self._save_settings({**self._templates, template_id: template}, template_id, backend, self._limits)
+                    self._save_settings({**self._templates, template_id: template}, template_id, backend,
+                                        self._limits, profiles=profiles)
                     self._results.pop(template["pipe_id"], None)
             except (OSError, RuntimeError, ValueError, TypeError):
                 image_path.unlink(missing_ok=True)
@@ -1366,16 +1536,26 @@ class PipeInspection:
                 self._recording = False
         return self.state()
 
-    def record_template_from_history(self, name: str, archive_root: Path, folder_name: str) -> dict:
-        folder = self._resolve_folder(archive_root, folder_name)
+    def record_template_from_history(self, name: str, archive_root: Path, folder_name: str, *, calibration="auto") -> dict:
+        png, info = self.enrollment_source(archive_root, folder_name, remeasure=calibration != "off",
+                                           require_round=calibration not in ("auto", "off"))
+        return self.record_template(name, png, info, calibration=calibration)
+
+    def enrollment_source(self, archive_root, folder_name, *, remeasure=True, optics_only=False, require_round=False):
+        with self._archive_source(archive_root, folder_name) as folder:
+            return self._archive_panorama(folder, self.unwrap_sample if remeasure else None, optics_only, require_round)
+
+    def _archive_panorama(self, folder, unwrap, optics_only, require_round):
         if folder.name.startswith("incomplete_"):
             raise ValueError("该历史记录四路采集不完整，不能录入为模板")
         image_path = folder / "unwrapped.png"
-        if not image_path.is_file():
+        if not optics_only and not image_path.is_file():
             raise FileNotFoundError("该历史记录未保存展开图，无法录入为模板")
         capture_meta = _read_capture_meta(folder)
+        if require_round and (not capture_meta or capture_meta.get("failure_reason")):
+            raise ValueError("该批次缺少有效的采集信息或采集失败，请重新采集完整圆管")
         if capture_meta.get("complete") is False:
-            raise ValueError("该历史记录四路采集不完整，不能录入为模板")
+            raise ValueError("该历史记录四路采集不完整，不能录入为模板或标定")
         insp_meta: dict = {}
         insp_path = folder / "inspection.json"
         if insp_path.is_file():
@@ -1389,6 +1569,23 @@ class PipeInspection:
         pipe_id = str(capture_meta.get("pipe_id") or insp_meta.get("pipe_id") or folder.name).strip()
         if not pipe_id or pipe_id.startswith("incomplete_"):
             raise ValueError("该历史记录四路采集不完整，不能录入为模板")
+        # A pre-calibration archive has no actual measured widths. Never infer
+        # them from camera_bounds (search windows) or use old PNGs with new geometry.
+        rebuild = _needs_round_rebuild(unwrapped_meta, require_round=require_round)
+        if rebuild and require_round and unwrap is None:
+            raise ValueError("无法重新展开旧批次，请检查展开模块")
+        if rebuild and unwrap is not None and all((folder / camera).is_file() for camera in RAW_CAMERA_FILES):
+            from image_codec import encode_mono8_png
+            image, info = unwrap(folder)
+            if info.get("phase_calibration_id") != AUTO_RING_CALIBRATION_ID or not _round_projection(info).get("sample"):
+                raise ValueError("旧样管原图无法确认圆管标定，请重新采集合格样管")
+            # Preview the actual remeasurement, not the unrelated old archived panorama.
+            png = encode_mono8_png(info["width"], info["height"], memoryview(image).cast("B"))
+            return png, dict(info, pipe_id=pipe_id)
+        if rebuild and require_round:
+            raise ValueError("旧批次缺少完整的四路原图，无法重算标定，请更换样管")
+        if optics_only:
+            return None, dict(unwrapped_meta, pipe_id=pipe_id)
         png = image_path.read_bytes()
         width = unwrapped_meta.get("width") or insp_meta.get("width")
         height = unwrapped_meta.get("height") or insp_meta.get("height")
@@ -1402,8 +1599,59 @@ class PipeInspection:
             "height": int(height) if height else None,
             "panorama_seam": unwrapped_meta.get("panorama_seam"),
             "phase_calibration_id": unwrapped_meta.get("phase_calibration_id"),
+            "body_localization": unwrapped_meta.get("body_localization"),
         }
-        return self.record_template(name, png, info)
+        return png, info
+
+    def calibration_archive_image(self, root, folder_name, pipe_id, filename):
+        """Read only a known camera or panorama from this exact batch, even without a verdict."""
+        if filename not in ("unwrapped.png", *RAW_CAMERA_FILES):
+            raise ValueError("未知标定图像")
+        with self._archive_source(root, folder_name) as folder:
+            if (folder / "capture.json").is_symlink():
+                raise ValueError("采集信息不能使用符号链接")
+            capture = _read_capture_meta(folder)
+            if not capture:
+                raise FileNotFoundError("没有可用的采集信息，请等待归档完成后重试")
+            if (capture.get("pipe_id") or folder.name) != pipe_id:
+                raise ValueError("批次与所选样管不一致，请重新选择")
+            path = folder / filename
+            if path.is_symlink() or not path.is_file():
+                raise FileNotFoundError("本批次没有保存这张图像")
+            return path.read_bytes()
+
+    def _prepare_result(self, info, template, *, has_image):
+        """Apply the same acquisition and calibration gates to live and replayed panoramas."""
+        pipe_id = info["pipe_id"]
+        result = {
+            "pipe_id": pipe_id, "template_id": template["id"], "template_name": template["name"],
+            "backend": self._backend, "status": "pending", "findings": [],
+            "width": info.get("width"), "height": info.get("height"),
+        }
+        phase = info.get("phase_calibration_id")
+        if label := _round_projection(info).get("label"):
+            result["round_calibration_label"] = label
+        if not has_image:
+            result.update(
+                status="error",
+                reason_code="capture_incomplete" if pipe_id.startswith("incomplete_") else "unwrap_failed",
+                reason=info.get("failure_reason") or "未生成可检测的展开图",
+            )
+        elif phase == OUTLINE_REVIEW_ID:
+            result.update(status="review", reason_code="unverified_outline", reason=OUTLINE_REVIEW_MESSAGE)
+        elif phase == CLIPPED_FACES_ID:
+            result.update(status="review", reason_code="clipped_tail",
+                          reason="管尾未拍全，已生成四面局部展开图，请重新采集整管。")
+        elif template["id"] != DEBUG_TEMPLATE_ID and template.get("phase_calibration_id") != phase:
+            result.update(
+                status="review",
+                reason_code="phase_calibration_mismatch",
+                reason="模板与当前展开图的相位标定不同，请使用当前标定重新录入模板",
+            )
+        elif template["id"] != DEBUG_TEMPLATE_ID and not _round_compatible(template, info):
+            result.update(status="review", reason_code="round_calibration_mismatch",
+                          reason="当前管径或工位与所选模板的圆管标定不匹配，请核对规格和标定")
+        return result
 
     def submit(self, png, info, archive: Path | None = None, *, image=None, after_encode=None):
         """Called by the capture worker with the unwrapped image (or encoded PNG)."""
@@ -1412,49 +1660,24 @@ class PipeInspection:
             if not self._enabled or self._closed or pipe_id in self._results:
                 return False
             template = self._templates[self._active]
-            result = {
-                "pipe_id": pipe_id, "template_id": template["id"], "template_name": template["name"],
-                "backend": self._backend, "status": "pending", "findings": [],
-                "width": info.get("width"), "height": info.get("height"),
-            }
+            result = self._prepare_result(info, template, has_image=png is not None or image is not None)
             self._results[pipe_id] = result
             while len(self._results) > 32:
                 self._results.popitem(last=False)
-            if png is None and image is None:
-                result.update(
-                    status="error",
-                    reason_code="capture_incomplete" if pipe_id.startswith("incomplete_") else "unwrap_failed",
-                    reason=info.get("failure_reason") or "未生成可检测的展开图",
-                )
-            elif info.get("phase_calibration_id") == OUTLINE_REVIEW_ID:
-                result.update(status="review", reason_code="unverified_outline", reason=OUTLINE_REVIEW_MESSAGE)
-            elif info.get("phase_calibration_id") == CLIPPED_FACES_ID:
-                result.update(status="review", reason_code="clipped_tail",
-                              reason="管尾未拍全，已生成四面局部展开图，请重新采集整管。")
-            elif (template["id"] != DEBUG_TEMPLATE_ID
-                  and template.get("phase_calibration_id") != info.get("phase_calibration_id")):
-                result.update(
-                    status="review",
-                    reason_code="phase_calibration_mismatch",
-                    reason="模板与当前展开图的相位标定不同，请使用当前标定重新录入模板",
-                )
-            elif self._running >= 2:
+            if result["status"] == "pending" and self._running >= 2:
                 result.update(
                     status="review",
                     reason_code="queue_busy",
                     reason="上一根钢管仍在检测，当前批次需要复核",
                 )
-            else:
+            if result["status"] == "pending":
                 self._running += 1
                 self._executor.submit(
                     self._inspect, png, info, archive, template, self._limits, dict(result),
                     image=image, after_encode=after_encode,
                 )
                 return True
-            _finalize_verdict(result)
-            action = build_verdict_guidance(result)
-            if action:
-                result["action"] = action
+            self._finish_verdict(result)
             self._archive_result(archive, result)
             self._condition.notify_all()
             snapshot = dict(result)
@@ -1516,7 +1739,20 @@ class PipeInspection:
             except (OSError, ValueError, TypeError) as exc:
                 result["archive_error"] = str(exc)
 
-    def _inspect(self, png, info, archive, template, limits, result, *, image=None, after_encode=None):
+    @staticmethod
+    def _finish_verdict(result):
+        _finalize_verdict(result)
+        action = build_verdict_guidance(result)
+        if action:
+            result["action"] = action
+        else:
+            result.pop("action", None)
+
+    def _evaluate(self, png, info, template, limits, result, *, image=None, after_encode=None):
+        """Compute a verdict without publishing it to the line or the archive."""
+        if result["status"] != "pending":
+            self._finish_verdict(result)
+            return
         started = time.perf_counter()
         prep_future = None
         try:
@@ -1571,7 +1807,8 @@ class PipeInspection:
             if not debug and _diagnostic_status(result) in ("mismatch", "fail"):
                 with self._condition:
                     other_templates = [
-                        item for tid, item in self._templates.items() if tid not in (template["id"], DEBUG_TEMPLATE_ID)
+                        item for tid, item in self._templates.items()
+                        if tid not in (template["id"], DEBUG_TEMPLATE_ID) and _round_compatible(item, info)
                     ]
                 matched = _find_matching_template(detection, template, other_templates, limits)
                 if matched is not None:
@@ -1613,15 +1850,13 @@ class PipeInspection:
                     prep_future.exception()
                 except Exception:
                     pass
-        _finalize_verdict(result)
-        action = build_verdict_guidance(result)
-        if action:
-            result["action"] = action
-        else:
-            result.pop("action", None)
+        self._finish_verdict(result)
         result["inspection_ms"] = round((time.perf_counter() - started) * 1000, 1)
         if info.get("last_frame_epoch") is not None:
             result["after_last_frame_ms"] = round((time.time() - info["last_frame_epoch"]) * 1000, 1)
+
+    def _inspect(self, png, info, archive, template, limits, result, *, image=None, after_encode=None):
+        self._evaluate(png, info, template, limits, result, image=image, after_encode=after_encode)
         self._archive_result(archive, result)
         with self._condition:
             self._running -= 1
@@ -1751,6 +1986,9 @@ class PipeInspection:
 
     def get_history_detail(self, archive_root: Path, folder_name: str) -> dict:
         folder = self._resolve_folder(archive_root, folder_name)
+        return self._history_detail(archive_root, folder)
+
+    def _history_detail(self, archive_root: Path, folder: Path) -> dict:
         insp_path = folder / "inspection.json"
         if not insp_path.is_file():
             raise FileNotFoundError("该批次未保存检测结果文件")
@@ -1771,6 +2009,18 @@ class PipeInspection:
             and not pipe_id.startswith("incomplete_")
             and capture_meta.get("complete") is not False
         )
+        replay_blocked = ""
+        if not complete:
+            replay_blocked = "该批次采集不完整，无法重新展开"
+        elif (folder / "capture.json").is_file() and not capture_meta:
+            replay_blocked = "采集信息损坏，无法重新展开"
+        elif capture_meta.get("pipe_id") and capture_meta["pipe_id"] != pipe_id:
+            replay_blocked = "采集编号与检测记录不一致，无法重新展开"
+        else:
+            missing = [name for name in RAW_CAMERA_FILES
+                       if not (folder / name).is_file() or (folder / name).is_symlink()]
+            if missing:
+                replay_blocked = "缺少有效原图：" + "、".join(missing)
         category_dir = _relative_category_dir(archive_root, folder)
         relative_path = f"{category_dir}/{folder.name}" if category_dir else folder.name
         with self._condition:
@@ -1784,13 +2034,136 @@ class PipeInspection:
             "inspected_at": inspected_at,
             "has_image": has_image,
             "complete": complete,
+            "replay_blocked": replay_blocked,
             "image_url": f"/api/inspection/history/{quote(folder.name, safe='')}/image.png" if has_image else "",
             "template_exists": template_exists,
             "training_label": training_sample_label(archive_root, folder.name),
             "result": data,
         }
 
-    def get_history_image(self, archive_root: Path, folder_name: str) -> tuple[bytes, dict]:
+    def replay_history(
+        self, archive_root: Path, folder_name: str, unwrap, *, captured_at: str = "",
+        unwrap_size: dict | None = None, tolerances: dict | None = None,
+    ) -> dict:
+        """One read-only trial. Never submit to the live queue, callbacks or archive."""
+        from image_codec import encode_mono8_png
+
+        with self._condition:
+            if self._enabled or self.is_busy():
+                raise RuntimeError("请先停止流水线并等待当前检测、调试或模板录入完成")
+            if self._load_error or not self._active:
+                raise RuntimeError(self._load_error or "请先选择检测模板")
+            if tolerances is not None and not isinstance(tolerances, dict):
+                raise ValueError("检测阈值格式错误")
+            limits = _tolerances({**self._limits, **(tolerances or {})})
+            template = self._templates[self._active]
+            self._replaying = True
+        try:
+            with self._archive_source(archive_root, folder_name) as folder:
+                signature = _replay_signature(folder)
+                record = self._history_detail(archive_root, folder)
+                if captured_at and record["captured_at"] != captured_at:
+                    raise RuntimeError("采集时间已变化，请重新选择历史记录")
+                if record["replay_blocked"]:
+                    raise ValueError(record["replay_blocked"])
+                image, info = unwrap(folder, unwrap_size)
+                info["pipe_id"] = record["pipe_id"]
+                result = self._prepare_result(info, template, has_image=True)
+                self._evaluate(None, info, template, limits, result, image=image)
+                png = encode_mono8_png(info["width"], info["height"], memoryview(image).cast("B"))
+                # Only the last server-computed trial can be accepted. Never trust a posted verdict.
+                token = uuid.uuid4().hex
+                with self._condition:
+                    self._replay = _ReplayPreview(token, folder, signature, png, info, deepcopy(result), dict(limits))
+                return {
+                    "replay_id": token,
+                    "result": result, "tolerances": limits, "unwrap_ms": info["elapsed_ms"],
+                    "image_url": f"/api/inspection/history/{quote(folder.name, safe='')}/image.png?replay={token}",
+                }
+        finally:
+            with self._condition:
+                self._replaying = False
+
+    def apply_history_replay(self, archive_root: Path, folder_name: str, replay_id: str) -> tuple[dict, Path, dict]:
+        """Accept the displayed trial once, without running inference or publishing a new capture."""
+        root = Path(archive_root).resolve()
+        with self._archive_move_lock, self._condition:
+            if self._enabled or self.is_busy():
+                raise RuntimeError("请停止流水线并等待检测或调试完成后再覆盖原判定")
+            trial = self._replay
+            if not trial or trial.token != replay_id or trial.folder.name != folder_name:
+                raise RuntimeError("调试结果已失效，请重新展开并检测")
+            folder = self._resolve_folder(root, folder_name)
+            if folder in self._archive_readers:
+                raise RuntimeError("该批次正在保存训练样本，请稍后重试")
+            if folder != trial.folder or _replay_signature(folder) != trial.signature:
+                raise RuntimeError("原记录已变化，请重新选择该批次并调试")
+            if trial.result.get("failure_kind") == "error" or "hole_count" not in trial.result:
+                raise RuntimeError("本次调试未完成检测，不能覆盖原判定")
+
+            old = self._history_detail(root, folder)
+            now = datetime.now().astimezone()
+            backup = folder / now.strftime("判定备份_%Y%m%d_%H%M%S_%f")
+            result = dict(trial.result, replay_override={
+                "at": now.isoformat(timespec="milliseconds"), "backup_dir": backup.name,
+                "previous_status": old["result"]["status"], "tolerances": trial.tolerances,
+            })
+            # Findings and template enrollment must use the matching pixels, seam and calibration.
+            info = dict(trial.info, file="unwrapped.png", archive_status="saved", revision=trial.token)
+            capture = _read_capture_meta(folder)
+            capture.update(pipe_id=old["pipe_id"], captured_at=old["captured_at"], unwrapped=info)
+            capture.setdefault("complete", True)
+            if isinstance(capture.get("中文摘要"), dict):
+                capture["中文摘要"].update({
+                    "展开状态": "成功", "展开图文件": "unwrapped.png", "展开图归档": "saved",
+                    "展开图尺寸": f'{info["width"]} × {info["height"]}',
+                })
+            target = self._replace_history_files(root, folder, backup, trial.png, capture, result)
+            self._replay = None
+            if old["pipe_id"] in self._results:
+                self._results[old["pipe_id"]] = result
+            with self._history_lock:
+                self._history_cache.pop(str(target / "inspection.json"), None)
+            return self._history_detail(root, target), folder, info
+
+    def _replace_history_files(self, root: Path, folder: Path, backup: Path,
+                               png: bytes, capture: dict, result: dict) -> Path:
+        """Stage complete replacements and restore the old files if publication or moving fails."""
+        names = ("unwrapped.png", "capture.json", "inspection.json")
+        replaced = []
+        backup.mkdir()
+        try:
+            for name in names:
+                if (folder / name).is_file():
+                    shutil.copy2(folder / name, backup / name)
+            (backup / "new-unwrapped.png").write_bytes(png)
+            _write_json(backup / "new-capture.json", capture)
+            _write_json(backup / "new-inspection.json", result)
+            # The capture viewer uses this mtime to find the newest pipe across restarts.
+            original = backup / "capture.json"
+            stamp = (original if original.exists() else backup / "inspection.json").stat()
+            os.utime(backup / "new-capture.json", ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            for name in names:
+                (backup / f"new-{name}").replace(folder / name)
+                replaced.append(name)
+            target, _ = self.classify_archive_folder(root, folder, result, reclassify=True)
+            return target
+        except Exception:
+            for name in reversed(replaced):
+                if (backup / name).exists():
+                    (backup / name).replace(folder / name)
+                else:
+                    (folder / name).unlink(missing_ok=True)
+            shutil.rmtree(backup, ignore_errors=True)
+            raise
+
+    def get_history_image(self, archive_root: Path, folder_name: str, *, replay_id: str | None = None) -> tuple[bytes, dict]:
+        if replay_id is not None:
+            with self._condition:
+                preview = self._replay
+                if not preview or (preview.folder.name, preview.token) != (folder_name, replay_id):
+                    raise FileNotFoundError("调试展开图已失效，请重新展开并检测")
+                return preview.png, preview.info
         folder = self._resolve_folder(archive_root, folder_name)
         image_path = folder / "unwrapped.png"
         if not image_path.is_file():
@@ -1812,18 +2185,18 @@ class PipeInspection:
         return image_path.read_bytes(), meta
 
     @contextmanager
-    def _training_source(self, root: Path, folder_name: str):
-        # Pin only this batch. A slow training disk must not block the next archive.
+    def _archive_source(self, root: Path, folder_name: str):
+        # Pin only this batch while copying training data or replaying the raw frames.
         with self._archive_move_lock:
             folder = self._resolve_folder(root, folder_name)
-            if folder in self._training_copies:
-                raise RuntimeError("正在保存该批次的训练样本，请勿重复操作")
-            self._training_copies.add(folder)
+            if folder in self._archive_readers:
+                raise RuntimeError("该批次正在调试或保存训练样本，请稍后重试")
+            self._archive_readers.add(folder)
         try:
             yield folder
         finally:
             with self._archive_move_lock:
-                self._training_copies.remove(folder)
+                self._archive_readers.remove(folder)
                 self._archive_move_lock.notify_all()
 
     def save_training_sample(
@@ -1833,7 +2206,7 @@ class PipeInspection:
         if not isinstance(verdict, str) or verdict not in _STATUS_TO_CATEGORY_DIR:
             raise ValueError("请选择人工审核结果：通过或不通过")
         root = Path(archive_root).resolve()
-        with self._training_source(root, folder_name) as folder:
+        with self._archive_source(root, folder_name) as folder:
             if (folder / "capture.json").is_symlink():
                 raise ValueError("采集信息不能使用符号链接")
             capture = _read_capture_meta(folder)
@@ -1868,7 +2241,7 @@ class PipeInspection:
             with TemporaryDirectory(dir=samples, prefix=".saving-") as tmp:
                 stage = Path(tmp) / "batch"
                 stage.mkdir()
-                files = ["capture.json", "unwrapped.png", "cam_0.png", "cam_90.png", "cam_180.png", "cam_270.png"]
+                files = ["capture.json", "unwrapped.png", *RAW_CAMERA_FILES]
                 if (folder / "inspection.json").is_file():
                     files.append("inspection.json")
                 for name in files:
@@ -1889,8 +2262,8 @@ class PipeInspection:
     ) -> dict:
         with self._archive_move_lock:
             folder = self._resolve_folder(archive_root, folder_name)
-            if folder in self._training_copies:
-                raise RuntimeError("该批次正在保存训练样本，请完成后再删除")
+            if folder in self._archive_readers:
+                raise RuntimeError("该批次正在调试或保存训练样本，请完成后再删除")
             if folder.is_symlink():
                 raise ValueError("不允许删除符号链接目录")
             insp_path = folder / "inspection.json"
@@ -1918,6 +2291,8 @@ class PipeInspection:
                 self._history_cache.pop(str(insp_path), None)
                 self._folder_path_index.pop(folder.name, None)
             with self._condition:
+                if self._replay and self._replay.folder == folder:
+                    self._replay = None
                 for key in (pipe_id, folder.name):
                     existing = self._results.get(key)
                     if existing is not None and existing.get("status") != "pending":
@@ -2385,7 +2760,11 @@ class PipelineCoordinator:
     def __init__(self, inspection: PipeInspection, service):
         self.inspection = inspection
         self.service = service
-        self._lock = threading.Lock()
+        if getattr(service, "unwrap_bridge", None) is not None:
+            service.unwrap_bridge.round_history = inspection.round_references
+            inspection.unwrap_sample = getattr(service, "unwrap_history", None)
+        self._lock = threading.RLock()
+        self._reset_calibration()
         self._archive_lock = threading.Lock()
         self._pending_archives: OrderedDict[str, dict] = OrderedDict()
         self._owned_acquisition = False
@@ -2399,12 +2778,14 @@ class PipelineCoordinator:
 
     def _sample_state_locked(self) -> dict:
         if self._sample_capture and self.service.mode != "acquisition":
+            self._calibration.remaining = 0
             self._sample_capture = False
             self._owned_sample_acquisition = False
             if self._sample_status == "waiting":
                 self._sample_status = "idle"
         return {
             "active": self._sample_capture,
+            "calibrating": self._calibration.remaining > 0,
             "status": self._sample_status,
             "pipe_id": self._sample_pipe_id,
             "error": self._sample_error,
@@ -2417,6 +2798,145 @@ class PipelineCoordinator:
     def is_sample_capturing(self) -> bool:
         with self._lock:
             return bool(self._sample_state_locked()["active"])
+
+    def _reset_calibration(self):
+        self._calibration = CalibrationDraft()
+        # Only the current live frame and remeasured legacy PNGs (at most MAX_SAMPLES).
+        # No imagery goes into the settings, the polling JSON or the production verdict.
+        self._calibration_frame = None
+        self._calibration_images = {}
+
+    def calibration_preview(self, body):
+        key = body.get("pipe_id")
+        view = body.get("view", "panorama")
+        scope = body.get("scope")
+        if not isinstance(key, str) or not key or scope not in ("current", "archive", "sample"):
+            raise ValueError("请选择要预览的标定样管")
+        if view not in ("panorama", "0", "90", "180", "270"):
+            raise ValueError("请选择展开图或四路相机之一")
+        filename = "unwrapped.png" if view == "panorama" else f"cam_{view}.png"
+        folder = body.get("folder_name") if scope == "archive" else None
+        if scope == "sample":
+            with self._lock:
+                row = self._calibration.rows.get(key)
+                if row is None:
+                    raise ValueError("样管已移出本轮，请重新选择")
+                folder = row[1]
+                cached = self._calibration_images.get(key)
+                latest = self._calibration_frame
+            if view == "panorama":
+                if cached is not None:
+                    return cached
+                if latest and latest[0] == key:
+                    _, png, image = latest
+                    if png is not None:
+                        return png, "capture"
+                    if image is None:
+                        raise FileNotFoundError("本次采集未生成展开图，请检查相机原图")
+                    # The callback runs before archive encoding. Encode on the HTTP thread only.
+                    from image_codec import encode_mono8_png
+                    height, width = image.shape
+                    encoded = encode_mono8_png(width, height, memoryview(image).cast("B"))
+                    with self._lock:
+                        if self._calibration_frame is latest:
+                            self._calibration_frame = (key, encoded, None)
+                    return encoded, "capture"
+        if scope == "current" and view == "panorama":
+            png, info = self.service.get_latest_unwrapped(key)
+            if info.get("pipe_id") != key:
+                raise ValueError("当前样管已更新，请重新选择")
+            return png, "current"
+        root = self.service.output_dir(create=False)
+        png = self.inspection.calibration_archive_image(root, folder or key, key, filename)
+        return png, "archive" if view == "panorama" else "camera"
+
+    def calibration_source(self, pipe_id, folder=None, *, optics_only=False):
+        if folder is None:
+            if not isinstance(pipe_id, str) or not pipe_id:
+                raise ValueError("请选择合格样管")
+            png, info = self.service.get_latest_unwrapped(pipe_id)
+            if info.get("failure_reason") or not _needs_round_rebuild(info, require_round=True):
+                return png, info
+            folder = pipe_id  # Previous-version live image restored from a capture on disk.
+        png, info = self.inspection.enrollment_source(self.service.output_dir(create=False), folder,
+                                                     optics_only=optics_only, require_round=True)
+        if pipe_id and info["pipe_id"] != pipe_id:
+            raise ValueError("历史批次已变化，请重新选择")
+        if optics_only and png is not None:
+            info = dict(info, preview_rebuilt=True)
+        return png, info
+
+    def calibration_action(self, body):
+        """One bounded admin draft; only the explicit save action writes settings."""
+        with self._lock:
+            station = getattr(self.service.unwrap_bridge, "projection_reference", None)
+            if not isinstance(station, ProjectionReference):
+                raise RuntimeError("当前定位方式或工位缺少圆管光学参考，请检查展开配方")
+            draft = self._calibration
+            action = body.get("action", "status")
+            active = self._sample_state_locked()["active"]
+            if action == "stop":
+                if draft.remaining:
+                    self.stop_sample_capture()
+            elif action != "status":
+                if active or self.service.mode == "acquisition":
+                    raise RuntimeError("请先完成或停止采集，再修改标定")
+                if self.inspection.state()["enabled"] or self.inspection.is_busy():
+                    raise RuntimeError("请先停止检测并等待当前任务完成")
+                draft.check(body)
+                if action == "start":
+                    count = body.get("count")
+                    if type(count) is not int or not 1 <= count <= MAX_SAMPLES - len(draft.rows):
+                        raise ValueError(f"本轮还可采集 {MAX_SAMPLES - len(draft.rows)} 组")
+                    self.start_sample_capture()
+                    draft.remaining = count
+                    draft.change()
+                elif action == "add":
+                    folder = body.get("folder_name")
+                    png, info = self.calibration_source(body.get("pipe_id"), folder, optics_only=True)
+                    # A restored current image may cease to be the latest before linked save.
+                    if folder is None and info.get("preview_rebuilt"):
+                        folder = info["pipe_id"]
+                    draft.add(info, station, folder)
+                    if png is not None:
+                        kind = "rebuilt" if info.get("preview_rebuilt") else "current"
+                        self._calibration_images[info["pipe_id"]] = (png, kind)
+                elif action == "remove":
+                    key = body.get("pipe_id")
+                    if not isinstance(key, str) or key not in draft.rows:
+                        raise ValueError("样本已不在本轮标定中")
+                    del draft.rows[key]
+                    self._calibration_images.pop(key, None)
+                    if self._calibration_frame and self._calibration_frame[0] == key:
+                        self._calibration_frame = None
+                    draft.change()
+                elif action == "reset":
+                    self._reset_calibration()
+                elif action == "delete":
+                    self.inspection.change_profile(remove=body.get("id"))
+                    draft.change()
+                elif action == "save":
+                    profile = draft.build(body, station)
+                    if body.get("mode") == "calibration":
+                        self.inspection.change_profile(create=profile)
+                    elif body.get("mode") == "both":
+                        key = body.get("template_source")
+                        if key not in profile["sample_ids"]:
+                            raise ValueError("请选择本轮参与计算的合格样管作为模板")
+                        png, info = self.calibration_source(key, draft.rows[key][1])
+                        if not compatible(observation(info), draft.rows[key][0]):
+                            raise ValueError("模板样管数据已变化，请移除并重新加入")
+                        self.inspection.record_template(body.get("template_name"), png, info, new_profile=profile)
+                    else:
+                        raise ValueError("请选择标定录入方式")
+                    self._reset_calibration()
+                else:
+                    raise ValueError("未知标定操作")
+            state = dict(self._calibration.view(station), profiles=self.inspection.calibration_catalog())
+        # Enumerate once on dialog open, never on the capture polling path or under the camera lock.
+        if action == "status" and body.get("include_sources") is True:
+            state["captures"] = _uninspected_round_sources(self.service.output_dir(create=False))
+        return state
 
     def start_sample_capture(self) -> dict:
         with self._lock:
@@ -2443,6 +2963,7 @@ class PipelineCoordinator:
 
     def stop_sample_capture(self, *, clear_result: bool = True) -> dict:
         with self._lock:
+            self._calibration.remaining = 0
             was_active = self._sample_capture
             owned = self._owned_sample_acquisition
             self._sample_capture = False
@@ -2493,7 +3014,21 @@ class PipelineCoordinator:
     def on_panorama_ready(self, png, info, archive: Path | None = None, *, image=None, after_encode=None):
         stop_epoch = None
         with self._lock:
-            if self._sample_capture:
+            if self._sample_capture and self._calibration.remaining:
+                # Never submit calibration frames to the production verdict path.
+                sample = dict(info or {})
+                if image is None and png is None:
+                    sample["failure_reason"] = "无展开图"
+                self._calibration.add(sample, self.service.unwrap_bridge.projection_reference,
+                                      Path(archive).name if archive else None, capture=True)
+                self._calibration_frame = (sample.get("pipe_id"), png, image)
+                self._calibration.remaining -= 1
+                if self._calibration.remaining:
+                    return False
+                self._sample_capture = self._owned_sample_acquisition = False
+                self._sample_status = "idle"
+                stop_epoch = self._acquisition_epoch
+            elif self._sample_capture:
                 self._sample_capture = False
                 self._owned_sample_acquisition = False
                 stop_epoch = self._acquisition_epoch
@@ -2605,7 +3140,7 @@ class PipelineCoordinator:
     def wait_done(self, pipe_id, timeout=10.0) -> None:
         self.inspection.wait_done(pipe_id, timeout=timeout)
 
-    def set_enabled(self, enabled):
+    def set_enabled(self, enabled, *, allow_debug=True):
         if type(enabled) is not bool:
             raise ValueError("流水线开关必须为布尔值")
         with self._lock:
@@ -2616,7 +3151,7 @@ class PipelineCoordinator:
                 self._sample_status = "idle"
                 self._sample_pipe_id = ""
                 self._sample_error = ""
-                state = self.inspection.set_enabled(True)
+                state = self.inspection.set_enabled(True, allow_debug=allow_debug)
                 if self.service.mode != "acquisition":
                     try:
                         self.service.start_acquisition()
@@ -2638,6 +3173,7 @@ class PipelineCoordinator:
             self.inspection.set_enabled(False)
             self._acquisition_epoch += 1
             self._owned_acquisition = False
+            self._calibration.remaining = 0
             self._sample_capture = False
             self._owned_sample_acquisition = False
             if self._sample_status == "waiting":

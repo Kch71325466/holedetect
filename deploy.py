@@ -298,8 +298,13 @@ def main():
         except OSError:
             try:
                 port=int((LOG/'web.port').read_text('ascii'))
-                if not query(port,'/api/health')['ok']:
+                health = query(port, '/api/health')
+                if not health['ok']:
                     raise ValueError()
+                if health.get('console_api') != 2:
+                    raise RuntimeError('旧版控制台仍在运行。请停止检测和采集，等待保存完成，'
+                                       '在原启动窗口按 Ctrl+C 退出，然后重新运行「一键部署启动.bat」。'
+                                       '只关闭网页不会更新服务。')
                 print(f'该目录的控制台已启动 http://{LOCAL}:{port}/')
                 if not args.no_browser and not args.check_only:
                     webbrowser.open(f'http://{LOCAL}:{port}/')
